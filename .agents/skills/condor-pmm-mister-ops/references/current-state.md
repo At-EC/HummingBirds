@@ -71,7 +71,11 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- 2026-11-29 L1 Tiny 子做市设计和书面规格均已确认，实施计划已完成并自审，但尚未实现、测试或部署。默认 `tiny_enabled=false`；规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。等待用户选择执行方式，实盘启用仍需单独授权。
+- 2026-11-29 L1 Tiny 已完成八项实现任务、逐任务审查和全分支最终审查，最终结论 Ready to merge: Yes，无剩余 Critical/Important/Minor 代码发现。最终代码提交 `8cf3b4c`；默认 `tiny_enabled=false`，未启用实盘、未重启 Bot。
+- Tiny 验证使用从当前提交归档源码构建的 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-dev-8cf3b4c`，显式运行全部测试文件为 312 passed。旧 `v2.17.0-tiny-dev` 标签曾停留在 `73a2280`，不得用于最终验证。
+- 执行过程中修复了迟到成交、取消后才更新 TP、DUAL_EXIT 选边、预算隔离、部分成交风险、合并拒绝/回退、两阶段恢复和旧快照成交历史问题。任何缺少完整历史标记的旧 Tiny 快照均 BLOCK，不猜测历史成交。
+- 当前证据为确定性 Paper 事件和隔离镜像测试，不是实际 `binance_paper_trade` 市场成交验证。真实 Paper、实盘参数和启用均需后续单独完成。
+- Tiny 规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，实施计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。
 
 ## 常用入口
 
