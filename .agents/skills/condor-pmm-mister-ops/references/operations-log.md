@@ -136,3 +136,12 @@
 - 验证：176 条接管记录全部有标记，无退出锁；重启后 healthy、running、READY、recovery_blocked=false，出现新挂单；旧 JSON 文件数为 0，无恢复阻断或 Unfinished loss exit record。158 笔重启前订单全部保留，新增 2 笔。
 - 提交与部署：运行镜像 `v2.17.0-recovery-legacy-cleanup`；本次仅更新项目记忆。
 - 遗留问题：无。
+
+## 2026-11-29：确认 PMM 多档位扩展方式
+
+- 用户目标：确认当前 BUY/SELL 各两个 spread 是否可以增加更多档位。
+- 实际改动：无配置、代码、订单或容器改动；只读当前实盘配置和 PMM 代码。
+- 新发现：spreads 列表可以直接扩展，对应 amounts_pct 必须同步配置；所有 BUY/SELL 权重统一归一化，增加档位不会自动增加预算。当前 max_active_executors_by_level 是每档限制而非全 Bot 总限制，TP 距离过滤仍逐档生效。
+- 验证：当前两档 spreads 均为 [0.0028, 0.0086]、权重均为 [2, 1]；给出了四档配置和资金分配示例，未执行实盘变更。
+- 提交与部署：仅更新项目记忆；无部署、无重启。
+- 遗留问题：用户尚未指定目标档位数、spreads 和每档权重，不能直接修改实盘。
