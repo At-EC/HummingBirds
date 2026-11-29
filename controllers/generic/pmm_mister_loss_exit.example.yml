@@ -41,11 +41,19 @@ loss_exit_cooldown_seconds: 60
 loss_exit_activation_delay_seconds: 300
 tp_order_distance_tolerance_pct: '0.001'
 no_budget_tp_cancel_distance_pct: '0'
+# Tiny is opt-in and does not authorize live deployment. Keep disabled until Paper validation
+# and an explicit parameter/deployment review are complete.
 tiny_enabled: false
+# Each spread must be > 0 and strictly below its corresponding L1 spread. Quantized Tiny
+# entry prices must remain strictly inside the current L1 band. This disabled example uses
+# L1 spreads of 0.0005, so do not enable it without first choosing compatible L1/Tiny spreads.
 tiny_buy_spread: '0.001'
 tiny_sell_spread: '0.001'
+# Quote amounts and TP must be > 0. Quantized amount/notional must satisfy min_order_amount_quote.
 tiny_buy_amount_quote: '10'
 tiny_sell_amount_quote: '10'
 tiny_take_profit: '0.004'
+# Re-entry requires both this cooldown (>= 0 seconds) and a strictly newer L1 generation.
 tiny_cooldown_time: 300
+# LIMIT or LIMIT_MAKER only. An unchanged-price merge creates a new order ID and may lose queue priority.
 tiny_order_type: LIMIT_MAKER

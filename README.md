@@ -423,3 +423,37 @@ python3 scripts/condor_recovery_check.py --container BOT_NAME
 - `references/operations-log.md`：追加记录每次用户目标、实际改动、新发现、验证、提交部署和遗留问题。
 
 每次任务完成后同步更新记忆并提交。历史状态必须带验证时间，秘密值不得写入记忆或仓库；历史快照不能替代当前实测。
+
+## 13. Tiny L1 生命周期、恢复与授权边界
+
+Tiny 默认 `tiny_enabled: false`。关闭时不创建 Tiny Executor 或订单，普通 L1 行为保持不变。`tests/paper_tiny_cycle_regression.py` 使用真实 Controller 决策、Orchestrator 动作路由和 PositionExecutor Paper 事件处理，以确定性事件验证生命周期；它不是实际 Paper 市场成交证明，更不是 Binance 实盘成交证明。
+
+### 参数约束
+
+| 参数 | 约束与风险 |
+|---|---|
+| `tiny_buy_spread` / `tiny_sell_spread` | 必须大于 0，且分别严格小于 `buy_spreads[0]` / `sell_spreads[0]`；量化后的 Tiny 入场价仍须严格位于当前 L1 买卖价之间。 |
+| `tiny_buy_amount_quote` / `tiny_sell_amount_quote` | 必须大于 0；量化后的数量和名义金额必须满足 `min_order_amount_quote` 及交易规则，否则跳过 Tiny，不阻断普通 L1。 |
+| `tiny_take_profit` | 必须大于 0；Tiny TP 位于 L1 范围内时保留原订单。 |
+| `tiny_cooldown_time` | 必须大于或等于 0，单位为秒。 |
+| `tiny_order_type` | 仅允许 `LIMIT` 或 `LIMIT_MAKER`；LIMIT_MAKER 仍可能因价格或盘口约束无法挂单或成交。 |
+
+示例保持默认关闭，其 L1 spread 为 `0.0005`、Tiny spread 为 `0.001`，两者不满足启用条件。启用前必须显式调整并复核这组参数，不能只把 `tiny_enabled` 改为 `true`。
+
+### 冷却与新 L1 双重门控
+
+任一侧 Tiny TP 完整收尾、或合并完成后，新一轮 Tiny 入场必须同时满足：当前时间达到 `cooldown_until`，以及当前 L1 generation 严格大于上一轮记录的 generation。只等待冷却、只刷新价格、或重复使用同一 L1 generation 都不会创建新 Tiny 对。首次任一侧成交后会对两侧 entry 发出收尾动作；两侧都成交则保持 `DUAL_EXIT`，直到两侧实际 TP 都完成。
+
+### 价格不变合并与排队风险
+
+仅当父 L1 已成交且 Tiny TP 超出当前 L1 范围时才准备合并。流程先撤销 Tiny TP 并按实际剩余数量对账，再撤销父 L1 原 TP，以**原 L1 TP 价格**重挂合并后的精确剩余数量。价格不变不代表订单不变：订单 ID 会改变，原排队位置可能丢失，新订单可能排队靠后或无法成交。不得把合并理解为保留原订单优先级，也不得用目标数量代替实际成交后的剩余数量。
+
+合并后 Tiny 不再保留独立退出单，继承父 L1 的 TP、early stop、loss exit、POSITION_HOLD、effectivization 和统一风控。退出成交按虚拟 lot 分配，但合并订单的总剩余数量必须等于 L1 与 Tiny 各 lot 剩余数量之和。
+
+### 保留订单重启核对
+
+恢复完成前不得创建新订单或激活亏损退出。合并中重启必须同时核对 Tiny `cycle_id`、`merge_id`、源/父 Executor ID、原订单 ID、撤单 ID、替代 TP 订单 ID，以及各订单的方向、状态、价格和实际剩余数量；不能只凭 state 字段判定安全。`RECONCILE` 或 `BLOCKED` 应先人工对账，不得盲目重放 merge/finalize/restore。恢复后重复 merge 不得再次撤单或增加数量，finalize 必须等到父 L1 替代 TP 已确认开放。
+
+### 部署授权边界
+
+先在真实 `binance_paper_trade` 运行环境完成完整 Paper 验证，再执行备份、开放订单与持仓基线、接管标记检查、保留订单重启和逐笔订单对照。只有用户明确提供并确认实盘 Tiny 参数、资金与最大回撤限制，并明确批准部署后，才可将 `tiny_enabled=true` 用于小资金实盘；测试通过、镜像构建成功或 Paper 配置存在均不构成实盘授权。实盘后仍需持续核对订单和日志，且不得将开发镜像标签直接视为生产批准。

@@ -1,0 +1,507 @@
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+from controllers.generic.pmm_mister_tiny import TinyBand, TinyState
+from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.event.events import (
+    BuyOrderCreatedEvent,
+    OrderCancelledEvent,
+    OrderFilledEvent,
+    SellOrderCreatedEvent,
+)
+from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+from hummingbot.strategy_v2.executors.position_executor.data_types import (
+    PositionExecutorConfig,
+    TripleBarrierConfig,
+)
+from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
+from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executor_actions import (
+    CreateExecutorAction,
+    FinalizeTinyMergeAction,
+    FinishTinyEntryAction,
+    MergeTinyPositionAction,
+    PrepareTinyMergeAction,
+)
+from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.models.executors_info import PerformanceReport
+from tiny_executor_regression import make_tiny_config, make_tiny_controller
+from tiny_recovery_regression import snapshots_for
+
+
+class PaperTinyScenario:
+    """Deterministic order-event transport around real Controller/Orchestrator/Executor code."""
+
+    def __init__(self, tiny_side=TradeType.BUY, tiny_tp_outside_l1=False,
+                 tiny_enabled=True, bootstrap=True):
+        self.now = 100.0
+        self.tiny_side = tiny_side
+        self.order_sequence = 0
+        self.order_requests = {}
+        self.controller = make_tiny_controller(make_tiny_config(
+            tiny_enabled=tiny_enabled,
+            tiny_buy_amount_quote="100",
+            tiny_sell_amount_quote="100",
+            tiny_take_profit="0.03" if tiny_tp_outside_l1 else "0.004",
+            tiny_cooldown_time=60,
+            min_order_amount_quote="0",
+        ))
+        self.controller.market_data_provider.time.side_effect = lambda: self.now
+        # PENDING makes the real persistence method a no-op; the harness owns snapshots explicitly.
+        self.controller.recovery_state = "PENDING"
+        self.controller._recovery_pending = {}
+
+        self.strategy = MagicMock(spec=StrategyV2Base)
+        connector = MagicMock(spec=PaperTradeExchange)
+        connector.quantize_order_amount.side_effect = lambda trading_pair, amount: amount
+        connector.quantize_order_price.side_effect = lambda trading_pair, price: price
+        connector.get_price_by_type.return_value = Decimal("100")
+        self.strategy.connectors = {"binance_paper_trade": connector}
+        self.strategy.controllers = {"bot-a": self.controller}
+        type(self.strategy).current_timestamp = PropertyMock(side_effect=lambda: self.now)
+        self.strategy.buy.side_effect = self._record_order_request
+        self.strategy.sell.side_effect = self._record_order_request
+
+        self.orchestrator = object.__new__(ExecutorOrchestrator)
+        self.orchestrator.strategy = self.strategy
+        self.orchestrator.executors_update_interval = 1.0
+        self.orchestrator.executors_max_retries = 10
+        self.orchestrator.active_executors = {"bot-a": []}
+        self.orchestrator.positions_held = {"bot-a": []}
+        self.orchestrator.cached_performance = {"bot-a": PerformanceReport()}
+
+        self.band = TinyBand(1, "l1-buy-1", "l1-sell-1", Decimal("98"), Decimal("102"))
+        self.l1 = {}
+        self.tiny = {}
+        if bootstrap:
+            self._create_l1_pair()
+            if tiny_enabled:
+                creates = self.step()
+                assert len(creates) == 2
+                assert all(isinstance(action, CreateExecutorAction) for action in creates)
+                self.execute(creates)
+                self.refresh()
+                self.tiny = {executor.config.tiny.side: executor for executor in self.executors
+                             if executor.config.tiny is not None}
+                assert set(self.tiny) == {TradeType.BUY, TradeType.SELL}
+                for executor in self.tiny.values():
+                    executor.control_open_order()
+                    self.acknowledge(executor, "open")
+
+    def _record_order_request(self, *args, **kwargs):
+        if args:
+            names = ("connector_name", "trading_pair", "amount", "order_type", "price", "position_action")
+            kwargs = {**dict(zip(names, args)), **kwargs}
+        self.order_sequence += 1
+        order_id = f"paper-{self.order_sequence}"
+        self.order_requests[order_id] = kwargs
+        return order_id
+
+    @property
+    def executors(self):
+        return self.orchestrator.active_executors["bot-a"]
+
+    def refresh(self):
+        self.controller.executors_info = [executor.executor_info for executor in self.executors]
+
+    def step(self, now=None, band=None):
+        if now is not None:
+            self.now = float(now)
+        if band is not None:
+            self.band = band
+        self.refresh()
+        return self.controller.tiny_actions_for_l1(
+            self.band, Decimal("100"), self.now
+        )
+
+    def execute(self, actions):
+        # Real action routing and executor construction; background scheduling is replaced by
+        # explicit control_task calls so every event ordering remains deterministic.
+        with patch.object(PositionExecutor, "get_trading_rules",
+                          side_effect=AttributeError("deterministic trading rules")), \
+                patch("hummingbot.strategy_v2.runnable_base.safe_ensure_future",
+                      side_effect=lambda coroutine: coroutine.close()):
+            self.orchestrator.execute_actions(actions)
+        for executor in self.executors:
+            if not isinstance(executor._sleep, AsyncMock):
+                executor._sleep = AsyncMock()
+        self.refresh()
+
+    def _l1_config(self, side):
+        executor_id = self.band.buy_executor_id if side == TradeType.BUY else self.band.sell_executor_id
+        return PositionExecutorConfig(
+            id=executor_id,
+            timestamp=self.now,
+            controller_id="bot-a",
+            connector_name="binance_paper_trade",
+            trading_pair="BTC-USDT",
+            side=side,
+            entry_price=self.band.buy_price if side == TradeType.BUY else self.band.sell_price,
+            amount=Decimal("0.8"),
+            level_id="buy_0" if side == TradeType.BUY else "sell_0",
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.001"),
+                open_order_type=OrderType.LIMIT,
+                take_profit_order_type=OrderType.LIMIT,
+            ),
+        )
+
+    def _create_l1_pair(self):
+        self.execute([
+            CreateExecutorAction(controller_id="bot-a", executor_config=self._l1_config(side))
+            for side in (TradeType.BUY, TradeType.SELL)
+        ])
+        self.l1 = {executor.config.side: executor for executor in self.executors
+                   if executor.config.tiny is None}
+
+    def tracked(self, executor, kind):
+        return {
+            "open": executor._open_order,
+            "tp": executor._take_profit_limit_order,
+        }[kind]
+
+    def acknowledge(self, executor, kind):
+        tracked = self.tracked(executor, kind)
+        assert tracked is not None and tracked.order_id in self.order_requests
+        order_id = tracked.order_id
+        request = self.order_requests[order_id]
+        trade_type = executor.config.side if kind == "open" else executor.close_order_side
+        event_class = BuyOrderCreatedEvent if trade_type == TradeType.BUY else SellOrderCreatedEvent
+        event = event_class(
+            timestamp=self.now,
+            type=request["order_type"],
+            trading_pair=executor.config.trading_pair,
+            amount=request["amount"],
+            price=request["price"],
+            order_id=order_id,
+            creation_timestamp=self.now,
+            exchange_order_id=f"exchange-{order_id}",
+            position=(PositionAction.OPEN if kind == "open" else PositionAction.CLOSE).value,
+        )
+        executor.process_order_created_event(None, executor.connectors[executor.config.connector_name], event)
+        self.refresh()
+        return order_id
+
+    def fill(self, executor, kind, amount=None, price=None, trade_id=None):
+        tracked = self.tracked(executor, kind)
+        assert tracked is not None and tracked.order is not None
+        order_id = tracked.order_id
+        request = self.order_requests[order_id]
+        trade_type = executor.config.side if kind == "open" else executor.close_order_side
+        fill_price = request["price"] if price is None else Decimal(price)
+        event = OrderFilledEvent(
+            timestamp=self.now,
+            order_id=order_id,
+            trading_pair=executor.config.trading_pair,
+            trade_type=trade_type,
+            order_type=request["order_type"],
+            price=fill_price,
+            amount=request["amount"] if amount is None else Decimal(amount),
+            trade_fee=AddedToCostTradeFee(),
+            exchange_trade_id=trade_id or f"fill-{order_id}",
+            exchange_order_id=f"exchange-{order_id}",
+            position=(PositionAction.OPEN if kind == "open" else PositionAction.CLOSE).value,
+        )
+        executor.process_order_filled_event(None, executor.connectors[executor.config.connector_name], event)
+        self.refresh()
+
+    def cancel(self, executor, kind):
+        tracked = self.tracked(executor, kind)
+        assert tracked is not None
+        executor.process_order_canceled_event(
+            None,
+            executor.connectors[executor.config.connector_name],
+            OrderCancelledEvent(timestamp=self.now, order_id=tracked.order_id),
+        )
+        self.refresh()
+
+    def complete(self, executor, kind):
+        tracked = self.tracked(executor, kind)
+        assert tracked is not None
+        executor.process_order_completed_event(None, executor.connectors[executor.config.connector_name], SimpleNamespace(
+            timestamp=self.now,
+            order_id=tracked.order_id,
+            exchange_order_id=f"exchange-{tracked.order_id}",
+            base_asset_amount=tracked.order.executed_amount_base,
+        ))
+        self.refresh()
+
+    def finish_entries(self):
+        actions = self.step(self.now + 1)
+        assert {type(action) for action in actions} == {FinishTinyEntryAction}
+        assert {action.executor_id for action in actions} == {e.config.id for e in self.tiny.values()}
+        self.execute(actions)
+        for executor in self.tiny.values():
+            if executor._open_order is not None and executor._open_order.order.is_open:
+                self.cancel(executor, "open")
+        for executor in self.tiny.values():
+            asyncio.run(executor.control_task())
+            if executor._tiny_filled_amount > 0:
+                tp_id = self.acknowledge(executor, "tp")
+                assert executor._paper_trade_orders[tp_id].current_state == OrderState.OPEN
+            else:
+                assert executor.status == RunnableStatus.TERMINATED
+                assert executor.close_type == CloseType.COMPLETED
+        self.refresh()
+        return actions
+
+    def close_tp(self, executor):
+        order_id = executor._take_profit_limit_order.order_id
+        self.fill(executor, "tp", trade_id=f"close-{order_id}")
+        self.complete(executor, "tp")
+        asyncio.run(executor.control_task())
+        assert executor._paper_trade_orders[order_id].current_state == OrderState.FILLED
+        assert executor.status == RunnableStatus.TERMINATED
+        assert executor.close_type == CloseType.TAKE_PROFIT
+
+    def fill_parent_and_place_tp(self):
+        parent = self.l1[self.tiny_side]
+        parent.control_open_order()
+        entry_id = self.acknowledge(parent, "open")
+        self.fill(parent, "open", trade_id="l1-entry-fill")
+        parent.place_take_profit_limit_order(
+            amount=Decimal("0.8"), price=Decimal("110") if self.tiny_side == TradeType.BUY else Decimal("90")
+        )
+        tp_id = self.acknowledge(parent, "tp")
+        assert entry_id != tp_id
+        return parent, tp_id
+
+    def run_merge_until_acknowledged(self):
+        parent, original_parent_tp = self.fill_parent_and_place_tp()
+        source = self.tiny[self.tiny_side]
+        self.fill(source, "open", amount="0.04", trade_id="tiny-entry-fill")
+        self.finish_entries()
+        tiny_tp = source._take_profit_limit_order.order_id
+        original_parent_price = self.order_requests[original_parent_tp]["price"]
+
+        prepare = self.step(self.now + 1)
+        assert len(prepare) == 1 and isinstance(prepare[0], PrepareTinyMergeAction)
+        self.execute(prepare)
+        assert source._paper_trade_orders[tiny_tp].current_state == OrderState.OPEN
+        self.cancel(source, "tp")
+        assert source._tiny_merge_ready
+        assert source._tiny_merge_remaining_amount == Decimal("0.04")
+
+        merge = self.step(self.now + 1)
+        assert len(merge) == 1 and isinstance(merge[0], MergeTinyPositionAction)
+        self.execute(merge)
+        self.cancel(parent, "tp")
+        merged_tp = parent._take_profit_limit_order.order_id
+        assert merged_tp != original_parent_tp
+        self.acknowledge(parent, "tp")
+        return source, parent, tiny_tp, original_parent_tp, merged_tp, original_parent_price
+
+
+def test_paper_tiny_buy_tp_waits_for_new_generation_and_cooldown():
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY)
+    source = scenario.tiny[TradeType.BUY]
+    scenario.fill(source, "open", amount="0.2", trade_id="buy-entry")
+    scenario.finish_entries()
+    tp_id = source._take_profit_limit_order.order_id
+    tp_request = scenario.order_requests[tp_id]
+    assert tp_request["amount"] == Decimal("0.2")
+    assert tp_request["price"] == Decimal("99.9") * Decimal("1.004")
+    assert tp_request["order_type"] == OrderType.LIMIT_MAKER
+    assert scenario.step(scenario.now + 1) == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+
+    scenario.close_tp(source)
+    assert scenario.step(scenario.now + 1) == []
+    coordinator = scenario.controller._tiny_coordinator
+    assert coordinator.state == TinyState.TP_WAIT_REFRESH
+    assert coordinator.cooldown_until == scenario.now + 60
+    old_ids = set(scenario.order_requests)
+
+    next_band = TinyBand(2, "l1-buy-2", "l1-sell-2", Decimal("98"), Decimal("102"))
+    assert scenario.step(coordinator.cooldown_until - 0.01, next_band) == []
+    assert set(scenario.order_requests) == old_ids
+    created = scenario.step(coordinator.cooldown_until, next_band)
+    assert len(created) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in created)
+    scenario.execute(created)
+    new_tiny = [executor for executor in scenario.executors
+                if executor.config.tiny is not None and executor.config.tiny.parent_l1_generation == 2]
+    assert len(new_tiny) == 2
+    for executor in new_tiny:
+        executor.control_open_order()
+        order_id = scenario.acknowledge(executor, "open")
+        assert order_id not in old_ids
+        assert executor._paper_trade_orders[order_id].current_state == OrderState.OPEN
+
+
+def test_paper_tiny_sell_mirrors_tp_side_price_and_cooldown():
+    scenario = PaperTinyScenario(tiny_side=TradeType.SELL)
+    source = scenario.tiny[TradeType.SELL]
+    scenario.fill(source, "open", amount="0.3", trade_id="sell-entry")
+    scenario.finish_entries()
+    tp_id = source._take_profit_limit_order.order_id
+    request = scenario.order_requests[tp_id]
+    assert source._paper_trade_orders[tp_id].trade_type == TradeType.BUY
+    assert request["amount"] == Decimal("0.3")
+    assert request["price"] == Decimal("100.1") * Decimal("0.996")
+
+    scenario.close_tp(source)
+    scenario.step(scenario.now + 1)
+    coordinator = scenario.controller._tiny_coordinator
+    assert coordinator.state == TinyState.TP_WAIT_REFRESH
+    next_band = TinyBand(2, "l1-buy-2", "l1-sell-2", Decimal("98"), Decimal("102"))
+    assert scenario.step(coordinator.cooldown_until - 0.01, next_band) == []
+    assert len(scenario.step(coordinator.cooldown_until, next_band)) == 2
+
+
+def test_paper_tp_inside_l1_is_retained_with_same_order_id():
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY)
+    scenario.fill_parent_and_place_tp()
+    source = scenario.tiny[TradeType.BUY]
+    scenario.fill(source, "open", amount="0.2", trade_id="retained-entry")
+    scenario.finish_entries()
+    tp_id = source._take_profit_limit_order.order_id
+    assert Decimal("98") < scenario.order_requests[tp_id]["price"] < Decimal("102")
+    scenario.strategy.cancel.reset_mock()
+
+    assert scenario.step(scenario.now + 1) == []
+
+    assert scenario.controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+    assert source._take_profit_limit_order.order_id == tp_id
+    assert source._paper_trade_orders[tp_id].current_state == OrderState.OPEN
+    scenario.strategy.cancel.assert_not_called()
+
+
+def test_paper_outside_tp_does_not_merge_when_parent_never_filled():
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY, tiny_tp_outside_l1=True)
+    source = scenario.tiny[TradeType.BUY]
+    scenario.fill(source, "open", amount="0.04", trade_id="unfilled-parent-entry")
+    scenario.finish_entries()
+    tp_id = source._take_profit_limit_order.order_id
+    assert scenario.order_requests[tp_id]["price"] > Decimal("102")
+    scenario.strategy.cancel.reset_mock()
+
+    assert scenario.step(scenario.now + 1) == []
+
+    assert scenario.controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+    assert source._take_profit_limit_order.order_id == tp_id
+    assert source._paper_trade_orders[tp_id].current_state == OrderState.OPEN
+    scenario.strategy.cancel.assert_not_called()
+    assert scenario.l1[TradeType.BUY]._take_profit_limit_order is None
+
+
+def test_paper_dual_exit_waits_for_both_actual_tp_orders():
+    scenario = PaperTinyScenario()
+    buy = scenario.tiny[TradeType.BUY]
+    sell = scenario.tiny[TradeType.SELL]
+    scenario.fill(buy, "open", amount="0.2", trade_id="dual-buy-entry")
+    scenario.fill(sell, "open", amount="0.3", trade_id="dual-sell-entry")
+    scenario.finish_entries()
+    buy_tp = buy._take_profit_limit_order.order_id
+    sell_tp = sell._take_profit_limit_order.order_id
+    assert buy_tp != sell_tp
+    assert scenario.order_requests[buy_tp]["amount"] == Decimal("0.2")
+    assert scenario.order_requests[sell_tp]["amount"] == Decimal("0.3")
+    assert scenario.step(scenario.now + 1) == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.DUAL_EXIT
+
+    scenario.close_tp(buy)
+    assert scenario.step(scenario.now + 1) == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.DUAL_EXIT
+    assert sell._paper_trade_orders[sell_tp].current_state == OrderState.OPEN
+
+    scenario.close_tp(sell)
+    assert scenario.step(scenario.now + 1) == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.TP_WAIT_REFRESH
+    assert buy.close_filled_amount == Decimal("0.2")
+    assert sell.close_filled_amount == Decimal("0.3")
+
+
+def test_paper_merge_preserves_l1_price_and_exact_remaining_conservation():
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY, tiny_tp_outside_l1=True)
+    source, parent, tiny_tp, original_tp, merged_tp, original_price = scenario.run_merge_until_acknowledged()
+    merged_request = scenario.order_requests[merged_tp]
+    assert original_price == Decimal("110")
+    assert merged_request["price"] == original_price
+    assert merged_request["amount"] == Decimal("0.84")
+    assert parent._paper_trade_orders[original_tp].current_state == OrderState.CANCELED
+    assert source._paper_trade_orders[tiny_tp].current_state == OrderState.CANCELED
+    assert parent._paper_trade_orders[merged_tp].current_state == OrderState.OPEN
+
+    finalize = scenario.step(scenario.now + 1)
+    assert finalize == [FinalizeTinyMergeAction(
+        controller_id="bot-a", executor_id=source.config.id,
+        cycle_id=source.config.tiny.cycle_id, merge_id=scenario.controller._tiny_coordinator.merge_id,
+    )]
+    scenario.execute(finalize)
+    assert source.status == RunnableStatus.TERMINATED
+    assert source.close_type == CloseType.COMPLETED
+    assert source._take_profit_limit_order is None
+    assert parent._take_profit_limit_order.order_id == merged_tp
+    assert parent.amount_to_close == Decimal("0.84")
+    assert sum(lot.remaining_amount for lot in parent.merged_exit_lots.values()) == Decimal("0.84")
+    assert parent.merged_exit_lots[parent.config.id].remaining_amount == Decimal("0.8")
+    assert parent.merged_exit_lots[source.config.id].remaining_amount == Decimal("0.04")
+    scenario.step(scenario.now + 1)
+    assert scenario.controller._tiny_coordinator.state == TinyState.MERGED
+
+
+def test_paper_merge_in_progress_restart_finalizes_without_duplicate_order():
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY, tiny_tp_outside_l1=True)
+    source, parent, _, _, merged_tp, original_price = scenario.run_merge_until_acknowledged()
+    records = {executor.config.id: executor.snapshot_recovery_state() for executor in (source, parent)}
+    configs = {executor.config.id: executor.config for executor in (source, parent)}
+    tiny_state = scenario.controller.snapshot_tiny_state()
+
+    restarted = PaperTinyScenario(
+        tiny_side=TradeType.BUY, tiny_tp_outside_l1=True, bootstrap=False
+    )
+    restarted.order_sequence = 1000
+    restarted.controller.restore_tiny_state(tiny_state)
+    restarted.band = scenario.band
+    for executor_id in (source.config.id, parent.config.id):
+        with patch.object(PositionExecutor, "get_trading_rules",
+                          side_effect=AttributeError("deterministic trading rules")):
+            restored = PositionExecutor(restarted.strategy, configs[executor_id])
+        restored._sleep = AsyncMock()
+        restored.restore_recovery_state(records[executor_id], snapshots_for(records[executor_id]))
+        restarted.orchestrator.active_executors["bot-a"].append(restored)
+    restarted.refresh()
+    restored_source = next(e for e in restarted.executors if e.config.id == source.config.id)
+    restored_parent = next(e for e in restarted.executors if e.config.id == parent.config.id)
+    assert restored_parent._take_profit_limit_order.order_id == merged_tp
+    assert restored_parent._take_profit_limit_order.order.current_state == OrderState.OPEN
+    assert restored_parent.amount_to_close == Decimal("0.84")
+    request_count = len(restarted.order_requests)
+
+    finalize = restarted.step(restarted.now + 1)
+    assert len(finalize) == 1 and isinstance(finalize[0], FinalizeTinyMergeAction)
+    restarted.execute(finalize)
+    restarted.step(restarted.now + 1)
+
+    assert restored_source.status == RunnableStatus.TERMINATED
+    assert restored_source.close_type == CloseType.COMPLETED
+    assert restarted.controller._tiny_coordinator.state == TinyState.MERGED
+    assert restored_parent._take_profit_limit_order.order_id == merged_tp
+    assert restored_parent._take_profit_limit_order.price == original_price
+    assert restored_parent.amount_to_close == Decimal("0.84")
+    assert len(restarted.order_requests) == request_count
+    restarted.strategy.sell.assert_not_called()
+    restarted.strategy.buy.assert_not_called()
+
+
+def test_paper_disabled_tiny_preserves_l1_baseline_without_tiny_orders():
+    scenario = PaperTinyScenario(tiny_enabled=False)
+    assert scenario.step() == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.WAIT_L1
+    assert len(scenario.executors) == 2
+    assert all(executor.config.tiny is None for executor in scenario.executors)
+
+    for executor in scenario.executors:
+        executor.control_open_order()
+        order_id = scenario.acknowledge(executor, "open")
+        assert executor._paper_trade_orders[order_id].current_state == OrderState.OPEN
+        assert scenario.order_requests[order_id]["amount"] == Decimal("0.8")
+    assert len(scenario.order_requests) == 2
+    assert not any(executor.config.tiny is not None for executor in scenario.executors)
