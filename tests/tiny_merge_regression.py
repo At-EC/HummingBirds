@@ -1000,3 +1000,148 @@ def test_effectivization_targets_only_merged_l1_with_position_hold():
     assert len(actions) == 1
     assert actions[0].executor_id == "l1-parent"
     assert actions[0].keep_position is True
+
+
+# Task 6 review: conflicting receipts and bounded dispatch.
+@pytest.mark.parametrize("field,value", [
+    ("merge_id", "other-merge"),
+    ("cycle_id", "other-cycle"),
+    ("source_executor_id", "other-source"),
+])
+def test_conflicting_parent_pending_receipt_enters_reconcile_without_touching_tp(field, value):
+    controller, _, parent = make_merge_ready_controller()
+    pending = {
+        "merge_id": "merge-1", "cycle_id": "tiny-1", "source_executor_id": "tiny-source",
+    }
+    pending[field] = value
+    parent.custom_info.update(
+        pending_l1_merge=pending,
+        take_profit_order_open=True,
+        take_profit_order_price="110",
+    )
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+    assert parent.custom_info["take_profit_order_open"] is True
+    assert parent.custom_info["take_profit_order_price"] == "110"
+    assert parent.custom_info["pending_l1_merge"] == pending
+
+
+def test_matching_parent_pending_receipt_waits_without_duplicate_dispatch():
+    controller, _, parent = make_merge_ready_controller()
+    parent.custom_info["pending_l1_merge"] = {
+        "merge_id": "merge-1", "cycle_id": "tiny-1", "source_executor_id": "tiny-source",
+    }
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+
+
+def test_no_receipt_loop_dispatches_once_then_valid_receipt_finalizes():
+    controller, _, parent = make_merge_ready_controller()
+    parent.custom_info.update(applied_tiny_merge_ids=[], take_profit_order_open=False)
+
+    first = controller.tiny_merge_actions()
+    assert len(first) == 1
+    assert isinstance(first[0], MergeTinyPositionAction)
+    assert controller.tiny_merge_actions() == []
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+
+    parent.custom_info.update(
+        applied_tiny_merge_ids=["merge-1"], take_profit_order_open=True,
+    )
+    actions = controller.tiny_merge_actions()
+    assert actions == [FinalizeTinyMergeAction(
+        controller_id="bot-a", executor_id="tiny-source", cycle_id="tiny-1", merge_id="merge-1"
+    )]
+
+
+def test_legitimate_new_merge_id_resets_dispatch_tracking():
+    controller, tiny, _ = make_merge_ready_controller()
+
+    assert isinstance(controller.tiny_merge_actions()[0], MergeTinyPositionAction)
+    assert controller.tiny_merge_actions() == []
+
+    controller._tiny_coordinator.merge_id = "merge-2"
+    tiny.custom_info["tiny_merge_id"] = "merge-2"
+    actions = controller.tiny_merge_actions()
+    assert len(actions) == 1
+    assert isinstance(actions[0], MergeTinyPositionAction)
+    assert actions[0].merge_id == "merge-2"
+
+
+@pytest.mark.parametrize("rejection", [
+    {"tiny_merge_rejected_merge_id": "merge-1"},
+    {"tiny_merge_rejected": True},
+])
+def test_explicitly_rejected_dispatch_enters_reconcile(rejection):
+    controller, _, parent = make_merge_ready_controller()
+    parent.custom_info["take_profit_order_open"] = True
+    assert isinstance(controller.tiny_merge_actions()[0], MergeTinyPositionAction)
+
+    parent.custom_info.update(rejection)
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+    assert parent.custom_info["take_profit_order_open"] is True
+
+
+def make_custom_info_parent_controller(tiny_side=TradeType.BUY, parent_side=TradeType.BUY):
+    from tiny_executor_regression import standard_info
+
+    controller = make_tiny_controller()
+    controller._tiny_coordinator.state = TinyState.MERGE_CANCELLING
+    controller._tiny_coordinator.cycle_id = "tiny-1"
+    controller._tiny_coordinator.merge_id = "merge-1"
+    controller._tiny_coordinator.merge_source_executor_id = "tiny-source"
+    info = {
+        "tiny_managed": True,
+        "tiny_parent_l1_executor_id": "l1-parent",
+        "tiny_merge_ready": True,
+        "tiny_merge_pending": True,
+        "tiny_merge_remaining_amount": Decimal("0.08"),
+        "tiny_merge_cost_quote": Decimal("7.92"),
+    }
+    if tiny_side is not None:
+        info["tiny_side"] = tiny_side
+    tiny = SimpleNamespace(
+        id="tiny-source", config=SimpleNamespace(tiny=None), custom_info=info,
+    )
+    parent = standard_info("l1-parent", parent_side or TradeType.BUY, trading=True)
+    parent.config.side = parent_side
+    parent.custom_info.update(close_type=None, take_profit_order_open=True)
+    if parent_side is not None:
+        parent.custom_info["side"] = parent_side
+    controller.executors_info = [tiny, parent]
+    return controller, tiny, parent
+
+
+@pytest.mark.parametrize("tiny_side,parent_side", [
+    (TradeType.SELL, TradeType.BUY),
+    (None, TradeType.BUY),
+    (TradeType.BUY, None),
+])
+def test_custom_info_parent_fallback_requires_exact_direction(tiny_side, parent_side):
+    controller, _, parent = make_custom_info_parent_controller(tiny_side, parent_side)
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+    assert parent.custom_info["take_profit_order_open"] is True
+
+
+def test_custom_info_parent_fallback_rejects_conflicting_side_metadata():
+    controller, _, parent = make_custom_info_parent_controller(TradeType.BUY, TradeType.BUY)
+    parent.custom_info["side"] = TradeType.SELL
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+
+
+def test_custom_info_parent_fallback_accepts_matching_direction():
+    controller, _, _ = make_custom_info_parent_controller(TradeType.BUY, TradeType.BUY)
+
+    actions = controller.tiny_merge_actions()
+
+    assert len(actions) == 1
+    assert isinstance(actions[0], MergeTinyPositionAction)
+    assert actions[0].executor_id == "l1-parent"

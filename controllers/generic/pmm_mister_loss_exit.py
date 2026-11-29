@@ -435,13 +435,26 @@ class PMMisterLossExit(_pmm_mister.PMMister):
 
     def _tiny_parent_l1_executor(self, tiny_executor):
         tiny = getattr(getattr(tiny_executor, "config", None), "tiny", None)
+        info = tiny_executor.custom_info
+        tiny_side = tiny.side if tiny is not None else info.get("tiny_side")
+        if tiny_side is None:
+            raise ValueError("Tiny parent direction metadata is missing")
         parent_id = (tiny.parent_l1_executor_id if tiny is not None
-                     else tiny_executor.custom_info.get("tiny_parent_l1_executor_id"))
+                     else info.get("tiny_parent_l1_executor_id"))
         parent = self._tiny_executor_by_id(parent_id)
         if parent is None or not _pmm_mister.standard_executor_info(parent):
             return None
-        if tiny is not None and getattr(parent.config, "side", None) != tiny.side:
-            return None
+        if tiny is not None:
+            if getattr(parent.config, "side", None) != tiny.side:
+                return None
+            return parent
+        parent_sides = [
+            side for side in (
+                getattr(parent.config, "side", None), parent.custom_info.get("side")
+            ) if side is not None
+        ]
+        if not parent_sides or any(side != tiny_side for side in parent_sides):
+            raise ValueError("Tiny custom-info parent direction is missing or mismatched")
         return parent
 
     def tiny_merge_actions(self) -> List[ExecutorAction]:
@@ -489,9 +502,24 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             coordinator.state = TinyState.RECONCILE
             return []
 
-        parent = self._tiny_parent_l1_executor(tiny)
+        try:
+            parent = self._tiny_parent_l1_executor(tiny)
+        except ValueError:
+            coordinator.state = TinyState.RECONCILE
+            return []
         parent_info = parent.custom_info if parent is not None else {}
-        if parent_info.get("tiny_merge_reconciliation_required", False):
+        if (parent_info.get("tiny_merge_reconciliation_required", False)
+                or parent_info.get("tiny_merge_rejected", False)
+                or parent_info.get("tiny_merge_rejected_merge_id") is not None):
+            coordinator.state = TinyState.RECONCILE
+            return []
+        pending = parent_info.get("pending_l1_merge")
+        if pending and (
+            not isinstance(pending, dict)
+            or pending.get("merge_id") != merge_id
+            or pending.get("cycle_id") != cycle_id
+            or pending.get("source_executor_id") != source_id
+        ):
             coordinator.state = TinyState.RECONCILE
             return []
         parent_closed = (
@@ -523,7 +551,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             )]
 
         if parent_closed:
-            if self._tiny_merge_action_sent == merge_id:
+            if pending or self._tiny_merge_action_sent == merge_id:
                 coordinator.state = TinyState.RECONCILE
                 return []
             if self._tiny_merge_restore_sent == merge_id:
@@ -534,8 +562,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 executor_id=tiny.id,
                 cycle_id=cycle_id,
             )]
-        pending = parent_info.get("pending_l1_merge") or {}
-        if pending.get("merge_id") == merge_id:
+        if pending or self._tiny_merge_action_sent == merge_id:
             return []
         self._tiny_merge_action_sent = merge_id
         return [MergeTinyPositionAction(
