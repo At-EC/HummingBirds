@@ -1293,6 +1293,11 @@ class PositionExecutor(ExecutorBase):
         }
         if self.config.tiny is not None:
             info.update({
+                "tiny_managed": True,
+                "tiny_cycle_id": self.config.tiny.cycle_id,
+                "tiny_parent_l1_executor_id": self.config.tiny.parent_l1_executor_id,
+                "tiny_l1_generation": self.config.tiny.parent_l1_generation,
+                "tiny_side": self.config.tiny.side,
                 "tiny_entry_finished": self._tiny_entry_finished,
                 "tiny_filled_amount": self._tiny_filled_amount,
                 "tiny_cost_quote": self._tiny_filled_quote,
