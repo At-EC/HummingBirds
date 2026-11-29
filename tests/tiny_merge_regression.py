@@ -48,7 +48,8 @@ def create_open_order(executor, amount=Decimal("1")):
     ))
 
 
-def fill_order(executor, order_id, amount, price, trade_id, side=TradeType.BUY, timestamp=101.0):
+def fill_order(executor, order_id, amount, price, trade_id, side=TradeType.BUY, timestamp=101.0,
+               trade_fee=None):
     executor.process_order_filled_event(None, None, OrderFilledEvent(
         timestamp=timestamp,
         order_id=order_id,
@@ -57,7 +58,7 @@ def fill_order(executor, order_id, amount, price, trade_id, side=TradeType.BUY, 
         order_type=OrderType.LIMIT,
         price=Decimal(price),
         amount=Decimal(amount),
-        trade_fee=AddedToCostTradeFee(),
+        trade_fee=trade_fee or AddedToCostTradeFee(),
         exchange_trade_id=trade_id,
         exchange_order_id=f"exchange-{order_id}",
         position=PositionAction.OPEN.value if side == TradeType.BUY else PositionAction.CLOSE.value,
@@ -374,21 +375,40 @@ def test_restore_rejects_wrong_cycle_or_existing_open_tp_without_replacement():
     assert tiny._strategy.sell.call_count == 1
 
 
-def test_finalize_tiny_merge_transfers_ownership_and_terminates_without_position_hold():
+def test_finalize_is_target_aware_and_waits_for_acknowledged_open_merged_tp():
+    from hummingbot.strategy_v2.models.executor_actions import FinalizeTinyMergeAction
+
     tiny = make_tiny_with_tp()
     assert tiny.prepare_tiny_merge("tiny-1", "merge-1")
     cancel_order(tiny, "tp-order")
+    l1 = make_l1_with_tp()
+    orchestrator = make_orchestrator([tiny, l1])
+    action = FinalizeTinyMergeAction(
+        controller_id="bot-a", executor_id=tiny.config.id, cycle_id="tiny-1", merge_id="merge-1"
+    )
 
     assert not tiny.finalize_tiny_merge("other-cycle", "merge-1")
     assert not tiny.finalize_tiny_merge("tiny-1", "other-merge")
+    orchestrator.execute_action(action)  # parent has not accepted the merge
     assert tiny.status == RunnableStatus.RUNNING
-    assert tiny.finalize_tiny_merge("tiny-1", "merge-1")
+    assert not tiny._tiny_merge_finalized
+
+    assert merge(l1, amount="0.6", cost="60")
+    cancel_order(l1, "tp-order")
+    orchestrator.execute_action(action)  # accepted, but replacement is not acknowledged/open yet
+    assert tiny.status == RunnableStatus.RUNNING
+    assert not tiny._tiny_merge_finalized
+
+    create_tp_order(l1, "merged-tp", Decimal("1.6"), Decimal("110"))
+    orchestrator.execute_action(action)
+    orchestrator.execute_action(action)  # repeated acknowledgement is idempotent
 
     assert tiny.status == RunnableStatus.TERMINATED
     assert tiny.close_type == CloseType.COMPLETED
     assert tiny.close_type != CloseType.POSITION_HOLD
     assert tiny._close_order is None
     assert tiny.get_custom_info()["tiny_merge_finalized"] is True
+    assert not tiny.restore_tiny_exit("tiny-1")
     assert tiny._strategy.sell.call_count == 1
     assert tiny._strategy.buy.call_count == 1
 
@@ -432,6 +452,9 @@ def test_orchestrator_routes_merge_actions_and_validates_source_cycle_and_parent
 
     tiny._tiny_merge_ready = True
     tiny._tiny_merge_id = "merge-1"
+    tiny._tiny_merge_reconciled = True
+    tiny._tiny_merge_remaining_amount = Decimal("0.4")
+    tiny._tiny_merge_cost_basis = Decimal("40")
     orchestrator.execute_action(action)
     l1.merge_tiny_position.assert_called_once_with(
         merge_id="merge-1", cycle_id="tiny-1", source_executor_id=tiny.config.id,
@@ -441,7 +464,7 @@ def test_orchestrator_routes_merge_actions_and_validates_source_cycle_and_parent
     orchestrator.execute_action(FinalizeTinyMergeAction(
         controller_id="bot-a", executor_id=tiny.config.id, cycle_id="tiny-1", merge_id="merge-1"
     ))
-    tiny.finalize_tiny_merge.assert_called_once_with("tiny-1", "merge-1")
+    tiny.finalize_tiny_merge.assert_called_once_with("tiny-1", "merge-1", l1)
     orchestrator.execute_action(RestoreTinyExitAction(
         controller_id="bot-a", executor_id=tiny.config.id, cycle_id="tiny-1"
     ))
@@ -479,3 +502,91 @@ def test_brief_merge_contract_accepts_just_placed_tp_and_uses_its_remaining_amou
     replacement = l1._strategy.sell.call_args_list[-1].args
     assert replacement[2] == Decimal("0.88")
     assert replacement[4] == Decimal("110")
+
+
+@pytest.mark.parametrize("remaining,cost", [("0.61", "60"), ("0.6", "61")])
+def test_merge_rejects_mismatched_source_receipt_quantities(remaining, cost):
+    from hummingbot.strategy_v2.models.executor_actions import MergeTinyPositionAction
+
+    tiny = make_tiny_with_tp()
+    assert tiny.prepare_tiny_merge("tiny-1", "merge-1")
+    cancel_order(tiny, "tp-order")
+    l1 = make_l1_with_tp()
+    original_tp = l1._take_profit_limit_order
+    orchestrator = make_orchestrator([tiny, l1])
+
+    orchestrator.execute_action(MergeTinyPositionAction(
+        controller_id="bot-a", executor_id=l1.config.id, source_executor_id=tiny.config.id,
+        cycle_id="tiny-1", merge_id="merge-1",
+        remaining_amount=Decimal(remaining), cost_quote=Decimal(cost),
+    ))
+
+    assert l1._take_profit_limit_order is original_tp
+    assert l1._pending_l1_merge is None
+    assert l1._applied_tiny_merge_ids == set()
+    l1._strategy.cancel.assert_not_called()
+
+
+def test_successful_merge_restore_is_rejected_without_extra_tiny_order():
+    from hummingbot.strategy_v2.models.executor_actions import RestoreTinyExitAction
+
+    tiny = make_tiny_with_tp()
+    assert tiny.prepare_tiny_merge("tiny-1", "merge-1")
+    cancel_order(tiny, "tp-order")
+    l1 = make_l1_with_tp()
+    assert merge(l1, amount="0.6", cost="60")
+    cancel_order(l1, "tp-order")
+    create_tp_order(l1, "merged-tp", Decimal("1.6"), Decimal("110"))
+    orchestrator = make_orchestrator([tiny, l1])
+
+    orchestrator.execute_action(RestoreTinyExitAction(
+        controller_id="bot-a", executor_id=tiny.config.id, cycle_id="tiny-1"
+    ))
+
+    assert tiny._take_profit_limit_order is None
+    assert tiny._strategy.sell.call_count == 1
+    assert not tiny._tiny_merge_restored
+
+
+def test_historical_partial_canceled_l1_tp_fill_is_included_before_merge():
+    l1 = make_l1_with_tp()
+    fill_order(
+        l1, "tp-order", "0.2", "110", "historical-partial", TradeType.SELL,
+        trade_fee=AddedToCostTradeFee(percent=Decimal("0.001")),
+    )
+    cancel_order(l1, "tp-order")
+    l1.place_take_profit_limit_order(Decimal("0.8"), Decimal("110"))
+    create_tp_order(l1, "merged-tp", Decimal("0.8"), Decimal("110"))
+
+    assert merge(l1)
+    cancel_order(l1, "merged-tp")
+
+    replacement = l1._strategy.sell.call_args_list[-1].args
+    assert replacement[2] == Decimal("0.88")
+    assert replacement[4] == Decimal("110")
+    l1_lot = l1.merged_exit_lots["l1-1"]
+    assert l1_lot.exited_amount == Decimal("0.2")
+    assert l1_lot.exit_quote == Decimal("22")
+    assert l1_lot.fees_quote == Decimal("0.022")
+
+
+def test_restore_then_second_prepare_publishes_new_actual_ready_receipt():
+    tiny = make_tiny_with_tp()
+    fill_order(tiny, "tp-order", "0.2", "105", "first-attempt-partial", TradeType.SELL)
+    assert tiny.prepare_tiny_merge("tiny-1", "merge-1")
+    cancel_order(tiny, "tp-order")
+    assert tiny._tiny_merge_remaining_amount == Decimal("0.4")
+    assert tiny.restore_tiny_exit("tiny-1")
+    create_tp_order(tiny, "restored-tp", Decimal("0.4"), Decimal("105"))
+
+    assert tiny.prepare_tiny_merge("tiny-1", "merge-2")
+    assert not tiny._tiny_merge_reconciled
+    cancel_order(tiny, "restored-tp")
+
+    info = tiny.get_custom_info()
+    assert info["tiny_merge_id"] == "merge-2"
+    assert info["tiny_merge_ready"] is True
+    assert info["tiny_merge_completed"] is False
+    assert info["tiny_merge_remaining_amount"] == Decimal("0.4")
+    assert info["tiny_merge_cost_basis"] == Decimal("40")
+    assert info["tiny_merge_fill_checkpoint"] == ["first-attempt-partial"]

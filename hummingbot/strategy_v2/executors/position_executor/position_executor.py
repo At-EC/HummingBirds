@@ -110,6 +110,7 @@ class PositionExecutor(ExecutorBase):
         # Target-side virtual lots and the one in-flight L1 TP replacement.
         self.merged_exit_lots: Dict[str, TinyExitLot] = {}
         self._applied_tiny_merge_ids = set()
+        self._applied_tiny_merge_order_ids: Dict[str, str] = {}
         self._pending_l1_merge: Optional[TinyMergeReceipt] = None
         self._pending_l1_merge_order_id: Optional[str] = None
         self._pending_l1_merge_cost_quote = Decimal("0")
@@ -764,34 +765,22 @@ class PositionExecutor(ExecutorBase):
                 or tracked.order_id != self._tiny_merge_order_id):
             return
         order = tracked.order
+        checkpoint = set()
+        filled_base, _, _ = self._current_l1_exit_totals(
+            fill_checkpoint=checkpoint,
+            fill_events=self._tiny_exit_fill_events,
+        )
         order_fills = getattr(order, "order_fills", None) if order is not None else None
-        events = {fill_id: event for (order_id, fill_id), event in self._tiny_exit_fill_events.items()
-                  if order_id == tracked.order_id}
-        filled_base = Decimal("0")
-        filled_quote = Decimal("0")
-        checkpoint = set(events)
-        if isinstance(order_fills, dict) and order_fills:
-            for fill_id, fill in order_fills.items():
-                filled_base += fill.fill_base_amount
-                filled_quote += fill.fill_quote_amount
-                checkpoint.add(fill_id)
-            for fill_id, event in events.items():
-                if fill_id not in order_fills:
-                    filled_base += event.amount
-                    filled_quote += event.amount * event.price
-        else:
-            filled_base = tracked.executed_amount_base
-            filled_quote = tracked.executed_amount_quote
-            if filled_base > 0 and filled_quote == 0:
-                price = tracked.average_executed_price or tracked.price
-                filled_quote = filled_base * price
-            if filled_base == 0:
-                for event in events.values():
-                    filled_base += event.amount
-                    filled_quote += event.amount * event.price
         if order is not None and order.is_filled:
-            filled_base = max(filled_base, order.amount)
-            filled_quote = max(filled_quote, order.amount * tracked.price)
+            current_accounted = (
+                sum((fill.fill_base_amount for fill in order_fills.values()), Decimal("0"))
+                if isinstance(order_fills, dict) and order_fills
+                else tracked.executed_amount_base
+            )
+            missing = max(order.amount - current_accounted, Decimal("0"))
+            if missing > 0:
+                filled_base += missing
+                checkpoint.add(f"{tracked.order_id}:terminal")
 
         remaining = max(self._tiny_filled_amount - filled_base, Decimal("0"))
         self._tiny_merge_remaining_amount = remaining
@@ -817,6 +806,12 @@ class PositionExecutor(ExecutorBase):
         self._tiny_merge_id = merge_id
         self._tiny_merge_order_id = tracked.order_id
         self._tiny_merge_take_profit_price = tracked.price
+        self._tiny_merge_ready = False
+        self._tiny_merge_restored = False
+        self._tiny_merge_reconciled = False
+        self._tiny_merge_remaining_amount = Decimal("0")
+        self._tiny_merge_cost_basis = Decimal("0")
+        self._tiny_merge_fill_checkpoint = []
         try:
             self.cancel_take_profit()
         except Exception as error:
@@ -825,11 +820,30 @@ class PositionExecutor(ExecutorBase):
             return False
         return True
 
-    def finalize_tiny_merge(self, cycle_id: str, merge_id: str) -> bool:
-        if (self.config.tiny is None or self.config.tiny.cycle_id != cycle_id
-                or not self._tiny_merge_pending or not self._tiny_merge_ready
-                or self._tiny_merge_id != merge_id or self._tiny_merge_finalized
-                or self._tiny_merge_reconciliation_required):
+    def has_acknowledged_tiny_merge(self, merge_id: str) -> bool:
+        order_id = self._applied_tiny_merge_order_ids.get(merge_id)
+        tracked = self._take_profit_limit_order
+        return bool(
+            merge_id in self._applied_tiny_merge_ids
+            and order_id
+            and tracked is not None
+            and tracked.order_id == order_id
+            and tracked.is_open
+        )
+
+    def finalize_tiny_merge(self, cycle_id: str, merge_id: str,
+                            target: Optional["PositionExecutor"] = None) -> bool:
+        if self.config.tiny is None or self.config.tiny.cycle_id != cycle_id or self._tiny_merge_id != merge_id:
+            return False
+        if self._tiny_merge_finalized:
+            return True
+        source_lot = (target.merged_exit_lots.get(self.config.id)
+                      if target is not None and target.config.id == self.config.tiny.parent_l1_executor_id
+                      else None)
+        if (not self._tiny_merge_pending or not self._tiny_merge_ready
+                or self._tiny_merge_reconciliation_required
+                or target is None or source_lot is None or source_lot.cycle_id != cycle_id
+                or not target.has_acknowledged_tiny_merge(merge_id)):
             return False
         self._tiny_merge_finalized = True
         self._tiny_merge_pending = False
@@ -863,21 +877,43 @@ class PositionExecutor(ExecutorBase):
         self._tiny_merge_restored = True
         return True
 
-    def _current_l1_exit_totals(self):
+    def _current_exit_orders(self):
+        orders = {}
+        candidates = [
+            self._take_profit_limit_order,
+            self._close_order,
+            *self._loss_exit_orders.values(),
+            *self._failed_orders,
+        ]
+        for tracked in candidates:
+            if tracked is None or tracked.order is None:
+                continue
+            # _failed_orders also contains entry orders; only actual exits belong here.
+            if tracked.order.trade_type != self.close_order_side:
+                continue
+            orders.setdefault(tracked.order_id or id(tracked), tracked)
+        return orders
+
+    def _current_l1_exit_totals(self, fill_checkpoint=None, fill_events=None):
         filled_base = Decimal("0")
         filled_quote = Decimal("0")
         fees_quote = Decimal("0")
-        orders = {}
-        for tracked in (self._close_order, self._take_profit_limit_order):
-            if tracked is not None:
-                orders[tracked.order_id or id(tracked)] = tracked
+        checkpoint = fill_checkpoint if fill_checkpoint is not None else set()
+        quote_asset = self.config.trading_pair.split("-")[1]
+        orders = self._current_exit_orders()
         for tracked in orders.values():
             order = tracked.order
-            order_fills = getattr(order, "order_fills", None) if order is not None else None
+            order_fills = getattr(order, "order_fills", None)
             if isinstance(order_fills, dict) and order_fills:
-                for fill in order_fills.values():
+                for fill_id, fill in order_fills.items():
+                    if fill_id in checkpoint:
+                        continue
+                    checkpoint.add(fill_id)
                     filled_base += fill.fill_base_amount
                     filled_quote += fill.fill_quote_amount
+                    fees_quote += fill.fee.fee_amount_in_token(
+                        self.config.trading_pair, fill.fill_price, fill.fill_base_amount, quote_asset
+                    )
             else:
                 amount = tracked.executed_amount_base
                 quote = tracked.executed_amount_quote
@@ -886,7 +922,23 @@ class PositionExecutor(ExecutorBase):
                     quote = amount * price
                 filled_base += amount
                 filled_quote += quote
-            fees_quote += tracked.cum_fees_quote
+                fees_quote += tracked.cum_fees_quote
+        for (order_id, fill_id), event in (fill_events or {}).items():
+            if fill_id in checkpoint:
+                continue
+            tracked = orders.get(order_id)
+            order_fills = getattr(tracked.order, "order_fills", None) if tracked is not None else None
+            if (tracked is not None and not order_fills
+                    and tracked.executed_amount_base > 0):
+                # Aggregate-only connectors already include this event in the totals above.
+                checkpoint.add(fill_id)
+                continue
+            checkpoint.add(fill_id)
+            filled_base += event.amount
+            filled_quote += event.amount * event.price
+            fees_quote += event.trade_fee.fee_amount_in_token(
+                self.config.trading_pair, event.price, event.amount, quote_asset
+            )
         return filled_base, filled_quote, fees_quote
 
     def merge_tiny_position(self, merge_id: str, cycle_id: str, source_executor_id: str,
@@ -979,6 +1031,7 @@ class PositionExecutor(ExecutorBase):
             self._tiny_merge_reconciliation_required = True
             return
         self._applied_tiny_merge_ids.add(receipt.merge_id)
+        self._applied_tiny_merge_order_ids[receipt.merge_id] = self._take_profit_limit_order.order_id
         self._pending_l1_merge = None
         self._pending_l1_merge_order_id = None
 
