@@ -77,6 +77,8 @@ class PositionExecutor(ExecutorBase):
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
         self._tiny_entry_finished = False
+        self._tiny_entry_order_id: Optional[str] = None
+        self._tiny_entry_terminal = False
         self._tiny_filled_amount = Decimal("0")
         self._tiny_filled_quote = Decimal("0")
         self._tiny_fill_ids = set()
@@ -122,6 +124,10 @@ class PositionExecutor(ExecutorBase):
 
         :return: The filled amount of the open order if it exists, otherwise 0.
         """
+        if self.config.tiny is not None and self._tiny_entry_finished:
+            return self.connectors[self.config.connector_name].quantize_order_amount(
+                trading_pair=self.config.trading_pair,
+                amount=self._tiny_filled_amount)
         if self._open_order:
             if self._open_order.fee_asset == self.config.trading_pair.split("-")[0]:
                 open_filled_amount = self._open_order.executed_amount_base - self._open_order.cum_fees_base
@@ -258,6 +264,8 @@ class PositionExecutor(ExecutorBase):
 
         :return: The entry price.
         """
+        if self.config.tiny is not None and self._tiny_entry_finished and self._tiny_filled_amount > 0:
+            return self._tiny_filled_quote / self._tiny_filled_amount
         if self._open_order and self._open_order.is_done:
             return self._open_order.average_executed_price
         elif self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER:
@@ -629,15 +637,54 @@ class PositionExecutor(ExecutorBase):
             self.close_type = CloseType.EXPIRED
             self.stop()
 
+    def _record_tiny_entry_fill(self, fill_id: str, amount: Decimal, amount_quote: Decimal):
+        if fill_id in self._tiny_fill_ids:
+            return
+        self._tiny_fill_ids.add(fill_id)
+        self._tiny_filled_amount += amount
+        self._tiny_filled_quote += amount_quote
+        if (self._tiny_entry_finished and self._tiny_filled_amount > 0
+                and self.status == RunnableStatus.SHUTTING_DOWN
+                and self.close_type == CloseType.COMPLETED):
+            self.close_type = None
+            self.close_timestamp = None
+            self._status = RunnableStatus.RUNNING
+
+    def _reconcile_tiny_entry_fills(self):
+        tracked = self._open_order
+        if (self.config.tiny is None or self._tiny_entry_order_id is None
+                or tracked is None or tracked.order_id != self._tiny_entry_order_id
+                or tracked.order is None):
+            return
+        order_fills = getattr(tracked.order, "order_fills", None)
+        if not isinstance(order_fills, dict):
+            return
+        for fill_id, fill in order_fills.items():
+            self._record_tiny_entry_fill(fill_id, fill.fill_base_amount, fill.fill_quote_amount)
+
+    def _finalize_tiny_entry_if_ready(self):
+        if not self._tiny_entry_finished:
+            return
+        self._reconcile_tiny_entry_fills()
+        if self._tiny_filled_amount > 0:
+            return
+        if self._tiny_entry_order_id is not None and not self._tiny_entry_terminal:
+            tracked = self._open_order
+            if (tracked is not None and tracked.order_id == self._tiny_entry_order_id
+                    and tracked.order is not None and tracked.order.is_done):
+                self._tiny_entry_terminal = True
+            else:
+                return
+        self.close_type = CloseType.COMPLETED
+        self._status = RunnableStatus.SHUTTING_DOWN
+
     def finish_tiny_entry(self, cycle_id: str) -> bool:
         if self.config.tiny is None or self.config.tiny.cycle_id != cycle_id:
             return False
         if self._tiny_entry_finished:
             return True
         self._tiny_entry_finished = True
-        if self._tiny_filled_amount == 0 and self.open_filled_amount == 0:
-            self.close_type = CloseType.COMPLETED
-            self._status = RunnableStatus.SHUTTING_DOWN
+        self._finalize_tiny_entry_if_ready()
         if self._open_order and self._open_order.order and self._open_order.order.is_open:
             self.cancel_open_order()
         return True
@@ -721,6 +768,9 @@ class PositionExecutor(ExecutorBase):
             position_action=PositionAction.OPEN,
         )
         self._open_order = TrackedOrder(order_id=order_id)
+        if self.config.tiny is not None:
+            self._tiny_entry_order_id = order_id
+            self._tiny_entry_terminal = False
         self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
 
     def control_barriers(self):
@@ -730,6 +780,13 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        if self.config.tiny is not None and self._tiny_entry_finished:
+            if (self._tiny_filled_amount > 0
+                    and self.config.triple_barrier_config.take_profit_order_type.is_limit_type()
+                    and self.open_filled_amount >= self.trading_rules.min_order_size
+                    and self.open_filled_amount_quote >= self.trading_rules.min_notional_size):
+                self.control_take_profit()
+            return
         if self._open_order and self._open_order.is_filled and self.open_filled_amount >= self.trading_rules.min_order_size \
                 and self.open_filled_amount_quote >= self.trading_rules.min_notional_size:
             self.control_stop_loss()
@@ -1060,13 +1117,9 @@ class PositionExecutor(ExecutorBase):
                     fee=event.trade_fee,
                 ))
         self.update_tracked_orders_with_order_id(event.order_id)
-        if (self.config.tiny is not None and self._open_order is not None
-                and event.order_id == self._open_order.order_id):
+        if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
             fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
-            if fill_id not in self._tiny_fill_ids:
-                self._tiny_fill_ids.add(fill_id)
-                self._tiny_filled_amount += event.amount
-                self._tiny_filled_quote += event.amount * event.price
+            self._record_tiny_entry_fill(fill_id, event.amount, event.amount * event.price)
         is_exit_fill = event.order_id in self._loss_exit_orders
         is_risk_close_fill = (self._close_order is not None
                               and event.order_id == self._close_order.order_id)
@@ -1097,6 +1150,9 @@ class PositionExecutor(ExecutorBase):
             self._update_paper_trade_order_state(event, OrderState.FILLED)
         self._total_executed_amount_backup += event.base_asset_amount
         self.update_tracked_orders_with_order_id(event.order_id)
+        if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
+            self._tiny_entry_terminal = True
+            self._finalize_tiny_entry_if_ready()
 
         historical_exit_order = self._loss_exit_orders.get(event.order_id)
         if historical_exit_order is not None:
@@ -1130,6 +1186,9 @@ class PositionExecutor(ExecutorBase):
             return
         if self._is_paper_trade():
             self._update_paper_trade_order_state(event, OrderState.CANCELED)
+        if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
+            self._tiny_entry_terminal = True
+            self._finalize_tiny_entry_if_ready()
         if event.order_id in self._loss_exit_orders:
             self._loss_exit_terminal_order_ids.add(event.order_id)
         if self._close_order and event.order_id == self._close_order.order_id:
@@ -1166,6 +1225,9 @@ class PositionExecutor(ExecutorBase):
             )
         if self._is_paper_trade():
             self._update_paper_trade_order_state(event, OrderState.FAILED)
+        if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
+            self._tiny_entry_terminal = True
+            self._finalize_tiny_entry_if_ready()
         if event.order_id in self._loss_exit_orders:
             self._loss_exit_terminal_order_ids.add(event.order_id)
         if self._open_order and event.order_id == self._open_order.order_id:

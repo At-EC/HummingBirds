@@ -6,7 +6,7 @@ import pytest
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.core.event.events import BuyOrderCreatedEvent, OrderFilledEvent
+from hummingbot.core.event.events import BuyOrderCreatedEvent, OrderCancelledEvent, OrderFilledEvent
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.executors.position_executor.tiny import TinyExecutionConfig
@@ -190,3 +190,100 @@ def test_finish_action_rejects_wrong_executor_type():
         ))
 
     orchestrator.create_executor.assert_not_called()
+
+
+def cancel_entry(executor):
+    executor.process_order_canceled_event(None, None, OrderCancelledEvent(
+        timestamp=101.0,
+        order_id="open-order",
+    ))
+
+
+def assert_limit_tp(executor, amount, price):
+    executor._strategy.sell.assert_called_once()
+    order = executor._strategy.sell.call_args.args
+    assert order[2] == Decimal(amount)
+    assert order[3] == OrderType.LIMIT
+    assert order[4] == price
+    assert executor._take_profit_limit_order.order_id == "tp-order"
+    assert executor._close_order is None
+
+
+def test_partial_fill_cancellation_preserves_actual_amount_and_average_cost_tp():
+    executor = attach_tiny(make_executor())
+    executor._status = RunnableStatus.RUNNING
+    create_open_order(executor)
+    fill_entry(executor, "0.4", "90", "fill-1")
+    fill_entry(executor, "0.2", "110", "fill-2")
+
+    assert executor.finish_tiny_entry("tiny-1")
+    cancel_entry(executor)
+
+    average_cost = Decimal("58") / Decimal("0.6")
+    assert executor.open_filled_amount == Decimal("0.6")
+    assert executor.amount_to_close == Decimal("0.6")
+    assert executor.entry_price == average_cost
+
+    executor.control_barriers()
+
+    assert_limit_tp(executor, "0.6", average_cost * Decimal("1.001"))
+
+
+def test_zero_fill_finish_late_fill_before_cancellation_uses_tiny_tp_not_market_close():
+    executor = attach_tiny(make_executor())
+    executor._status = RunnableStatus.RUNNING
+    executor._sleep = AsyncMock()
+    create_open_order(executor)
+
+    assert executor.finish_tiny_entry("tiny-1")
+    fill_entry(executor, "0.25", "80", "late-fill")
+    asyncio.run(executor.control_task())
+    cancel_entry(executor)
+    executor.control_barriers()
+
+    assert executor._tiny_filled_amount == Decimal("0.25")
+    assert executor.open_filled_amount == Decimal("0.25")
+    assert executor.status == RunnableStatus.RUNNING
+    assert executor.close_type != CloseType.COMPLETED
+    assert_limit_tp(executor, "0.25", Decimal("80") * Decimal("1.001"))
+
+
+def test_fill_after_cancellation_state_update_is_accounted_once_and_gets_tiny_tp():
+    executor = attach_tiny(make_executor())
+    executor._status = RunnableStatus.RUNNING
+    create_open_order(executor)
+    fill_entry(executor, "0.2", "90", "fill-before-cancel")
+
+    assert executor.finish_tiny_entry("tiny-1")
+    cancel_entry(executor)
+    fill_entry(executor, "0.3", "110", "fill-after-cancel")
+    fill_entry(executor, "0.3", "110", "fill-after-cancel")
+
+    assert executor._tiny_filled_amount == Decimal("0.5")
+    assert executor._tiny_filled_quote == Decimal("51")
+    assert executor.open_filled_amount == Decimal("0.5")
+
+    executor.control_barriers()
+
+    average_cost = Decimal("51") / Decimal("0.5")
+    assert_limit_tp(executor, "0.5", average_cost * Decimal("1.001"))
+
+
+def test_genuine_zero_fill_terminal_cancellation_completes_without_position_hold():
+    executor = attach_tiny(make_executor())
+    executor._status = RunnableStatus.RUNNING
+    executor._sleep = AsyncMock()
+    create_open_order(executor)
+
+    assert executor.finish_tiny_entry("tiny-1")
+    assert executor.status == RunnableStatus.RUNNING
+    assert executor.close_type != CloseType.COMPLETED
+
+    cancel_entry(executor)
+
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    assert executor.close_type == CloseType.COMPLETED
+    asyncio.run(executor.control_shutdown_process())
+    assert executor.status == RunnableStatus.TERMINATED
+    assert executor.close_type != CloseType.POSITION_HOLD
+    executor._strategy.sell.assert_not_called()
