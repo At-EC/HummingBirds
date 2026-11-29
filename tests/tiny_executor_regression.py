@@ -802,3 +802,132 @@ def test_tiny_exposure_remains_in_risk_positions():
     )
     controller.positions_held = [position]
     assert controller.get_positions_for_risk() == [position]
+
+
+# Review: existing Tiny lifecycles must not depend on a complete unfilled L1 band.
+from hummingbot.strategy_v2.models.executor_actions import FinishTinyEntryAction
+
+
+def review_l1_action(executor_id, side, price):
+    config = PositionExecutorConfig(
+        id=executor_id,
+        controller_id="bot-a",
+        connector_name="binance_paper_trade",
+        trading_pair="BTC-USDT",
+        side=side,
+        entry_price=Decimal(price),
+        amount=Decimal("1"),
+        level_id="buy_0" if side == TradeType.BUY else "sell_0",
+    )
+    return CreateExecutorAction(controller_id="bot-a", executor_config=config)
+
+
+@pytest.mark.parametrize("parent_present", [True, False])
+def test_missing_or_filled_l1_parent_does_not_stop_first_fill_pair_finish(parent_present):
+    controller = make_tiny_controller()
+    band = l1_band(1)
+    created = controller.tiny_actions_for_l1(band, Decimal("700"), 100.0)
+    configs = {action.executor_config.side: action.executor_config for action in created}
+    buy = tiny_info(configs[TradeType.BUY], filled="0.2")
+    sell = tiny_info(configs[TradeType.SELL])
+    controller.executors_info = [buy, sell]
+    if parent_present:
+        controller.executors_info.append(standard_info("l1-buy", TradeType.BUY, trading=True))
+    controller.processed_data = {"reference_price": Decimal("700")}
+
+    actions = controller._with_tiny_actions([])
+
+    finish = [action for action in actions if isinstance(action, FinishTinyEntryAction)]
+    assert {action.executor_id for action in finish} == {buy.id, sell.id}
+    assert not any(isinstance(action, CreateExecutorAction) for action in actions)
+    assert controller._tiny_coordinator.state == TinyState.ENTRY_CLOSING
+    if parent_present:
+        assert "l1-buy" in controller._tiny_parent_fills
+
+
+def test_one_sided_tiny_follow_continues_while_opposite_l1_is_trading():
+    controller = make_tiny_controller()
+    created = controller.tiny_actions_for_l1(
+        l1_band(1, "l1-buy-1", "l1-sell-1"), Decimal("700"), 100.0
+    )
+    configs = {action.executor_config.side: action.executor_config for action in created}
+    buy = tiny_info(configs[TradeType.BUY])
+    sell = tiny_info(configs[TradeType.SELL])
+    sell_parent = standard_info("l1-sell-1", TradeType.SELL, "702", trading=True)
+    controller.executors_info = [buy, sell, sell_parent]
+    controller.processed_data = {"reference_price": Decimal("700")}
+    replacement = review_l1_action("l1-buy-2", TradeType.BUY, "697")
+
+    actions = controller._with_tiny_actions([replacement])
+
+    finish = [action for action in actions if isinstance(action, FinishTinyEntryAction)]
+    assert [action.executor_id for action in finish] == [buy.id]
+    assert sell.id not in {action.executor_id for action in finish}
+    creates = [action for action in actions if isinstance(action, CreateExecutorAction)]
+    assert creates == [replacement]
+
+
+def test_late_opposite_fill_moves_tp_active_to_dual_exit_and_blocks_new_entries():
+    controller = make_tiny_controller()
+    band = l1_band(1)
+    created = controller.tiny_actions_for_l1(band, Decimal("700"), 100.0)
+    configs = {action.executor_config.side: action.executor_config for action in created}
+    controller.executors_info = [
+        tiny_info(configs[TradeType.BUY], filled="0.2"),
+        tiny_info(configs[TradeType.SELL]),
+    ]
+    controller.tiny_actions_for_l1(band, Decimal("700"), 101.0)
+    buy, sell = prepare_finished_pair(controller, created, "0.2", "0")
+    buy.custom_info.update(take_profit_order_open=True, take_profit_order_price="706")
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 102.0) == []
+    assert controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+
+    sell.is_trading = True
+    sell.custom_info.update(
+        tiny_filled_amount=Decimal("0.3"),
+        tiny_cost_quote=Decimal("210.21"),
+        open_filled_amount=Decimal("0.3"),
+        remaining_position_amount=Decimal("0.3"),
+    )
+    actions = controller.tiny_actions_for_l1(band, Decimal("700"), 103.0)
+    assert not any(isinstance(action, CreateExecutorAction) for action in actions)
+    assert controller._tiny_coordinator.state == TinyState.DUAL_EXIT
+
+    buy.is_active = False
+    buy.is_done = True
+    buy.custom_info.update(
+        take_profit_order_open=False,
+        remaining_position_amount=Decimal("0"),
+        close_filled_amount=Decimal("0.2"),
+    )
+    sell.custom_info.update(take_profit_order_open=True, take_profit_order_price="697")
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 104.0) == []
+    assert controller._tiny_coordinator.state == TinyState.DUAL_EXIT
+
+    sell.is_active = False
+    sell.is_done = True
+    sell.custom_info.update(
+        take_profit_order_open=False,
+        remaining_position_amount=Decimal("0"),
+        close_filled_amount=Decimal("0.3"),
+    )
+    controller._tiny_parent_fills.update({"l1-buy", "l1-sell", "unrelated-parent"})
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 105.0) == []
+    assert controller._tiny_coordinator.state == TinyState.TP_WAIT_REFRESH
+    assert controller._tiny_parent_fills == {"unrelated-parent"}
+
+    controller.processed_data = {"reference_price": Decimal("700")}
+    actions = controller._with_tiny_actions([])
+    assert not any(isinstance(action, CreateExecutorAction) for action in actions)
+
+
+def test_no_l1_without_existing_tiny_remains_noop_and_new_complete_band_still_creates():
+    controller = make_tiny_controller()
+    controller.processed_data = {"reference_price": Decimal("700")}
+    assert controller._with_tiny_actions([]) == []
+    assert controller._tiny_coordinator.state == TinyState.WAIT_L1
+    assert controller._tiny_l1_generation == 0
+
+    created = controller.tiny_actions_for_l1(l1_band(1), Decimal("700"), 100.0)
+    assert len(created) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in created)

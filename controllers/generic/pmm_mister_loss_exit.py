@@ -152,8 +152,6 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         self._tiny_l1_generation = 0
         self._tiny_l1_pairs = {}
         self._tiny_parent_fills = set()
-        self._tiny_tp_seen = set()
-        self._tiny_seen_cycles = set()
 
     def _ensure_tiny_state(self):
         """Keep lightweight test/recovery construction compatible with normal init."""
@@ -167,10 +165,6 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             self._tiny_l1_pairs = {}
         if not hasattr(self, "_tiny_parent_fills"):
             self._tiny_parent_fills = set()
-        if not hasattr(self, "_tiny_tp_seen"):
-            self._tiny_tp_seen = set()
-        if not hasattr(self, "_tiny_seen_cycles"):
-            self._tiny_seen_cycles = set()
         return self._tiny_coordinator
 
     @staticmethod
@@ -252,9 +246,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             for executor_id in (buy_executor_id, sell_executor_id)
         ]
 
-    def _tiny_band_for_l1(self, create_actions, stopped_executor_ids) -> Optional[TinyBand]:
-        """Resolve one generation for both quotes created or observed together."""
-        self._ensure_tiny_state()
+    def _tiny_l1_quotes(self, create_actions, stopped_executor_ids):
         quotes = {}
         for executor in self.executors_info:
             if not _pmm_mister.standard_executor_info(executor):
@@ -273,6 +265,12 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             level_id = getattr(config, "level_id", None)
             if level_id in ("buy_0", "sell_0"):
                 quotes[level_id] = config
+        return quotes
+
+    def _tiny_band_for_l1(self, create_actions, stopped_executor_ids) -> Optional[TinyBand]:
+        """Resolve one generation for both quotes created or observed together."""
+        self._ensure_tiny_state()
+        quotes = self._tiny_l1_quotes(create_actions, stopped_executor_ids)
         if set(quotes) != {"buy_0", "sell_0"}:
             return None
         buy, sell = quotes["buy_0"], quotes["sell_0"]
@@ -291,6 +289,32 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         # Only the current pair is needed to stabilize a shared batch generation.
         self._tiny_l1_pairs = {pair: generation}
         return TinyBand(generation, buy.id, sell.id, buy_price, sell_price)
+
+    def _tiny_monitoring_band(self, create_actions, stopped_executor_ids, complete_band):
+        """Track partial L1 replacements without making them eligible for new entries."""
+        if complete_band is not None or self._tiny_band is None:
+            return complete_band
+        previous = self._tiny_band
+        quotes = self._tiny_l1_quotes(create_actions, stopped_executor_ids)
+        if not quotes:
+            return previous
+        buy = quotes.get("buy_0")
+        sell = quotes.get("sell_0")
+        buy_id = buy.id if buy is not None else previous.buy_executor_id
+        sell_id = sell.id if sell is not None else previous.sell_executor_id
+        if buy_id == previous.buy_executor_id and sell_id == previous.sell_executor_id:
+            return previous
+        try:
+            buy_price = Decimal(str(buy.entry_price)) if buy is not None else previous.buy_price
+            sell_price = Decimal(str(sell.entry_price)) if sell is not None else previous.sell_price
+        except (InvalidOperation, TypeError, ValueError):
+            return previous
+        if not buy_price.is_finite() or not sell_price.is_finite() or buy_price <= 0 or sell_price <= 0:
+            return previous
+        self._tiny_l1_generation = max(self._tiny_l1_generation, previous.generation) + 1
+        return TinyBand(
+            self._tiny_l1_generation, buy_id, sell_id, buy_price, sell_price
+        )
 
     def _record_tiny_parent_fills(self):
         for executor in self.executors_info:
@@ -347,7 +371,6 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         remaining = self._tiny_decimal(info, "remaining_position_amount")
         closed = self._tiny_decimal(info, "close_filled_amount")
         status = "PARTIALLY_FILLED" if closed > 0 or remaining < filled else "OPEN"
-        self._tiny_tp_seen.add((tiny.cycle_id, executor.id))
         return TinyTpView(
             cycle_id=tiny.cycle_id,
             source_executor_id=executor.id,
@@ -356,6 +379,19 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             price=price,
             status=status,
         )
+
+    def _prune_retired_tiny_parents(self, cycle_id: str):
+        retired_parents = set()
+        retained_parents = set()
+        for executor in self.executors_info:
+            if not _pmm_mister.tiny_executor_info(executor):
+                continue
+            tiny = getattr(executor.config, "tiny", None)
+            if tiny is None:
+                continue
+            target = retired_parents if tiny.cycle_id == cycle_id else retained_parents
+            target.add(tiny.parent_l1_executor_id)
+        self._tiny_parent_fills.difference_update(retired_parents - retained_parents)
 
     def _tiny_cycle_complete(self, entries, state: TinyState) -> bool:
         if state not in {TinyState.ENTRY_CLOSING, TinyState.TP_ACTIVE, TinyState.DUAL_EXIT}:
@@ -377,16 +413,19 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         return True
 
     def tiny_actions_for_l1(
-            self, band: TinyBand, reference_price: Decimal, now: float
+            self, band: Optional[TinyBand], reference_price: Decimal, now: float,
+            allow_create: bool = True,
     ) -> List[ExecutorAction]:
         if not self.config.tiny_enabled:
             return []
         coordinator = self._ensure_tiny_state()
         previous_band = self._tiny_band
         self._record_tiny_parent_fills()
-        actions = self._tiny_follow_refresh_actions(previous_band, band)
-        self._tiny_band = band
-        coordinator.generation = band.generation
+        actions = []
+        if band is not None:
+            actions = self._tiny_follow_refresh_actions(previous_band, band)
+            self._tiny_band = band
+            coordinator.generation = band.generation
 
         all_tiny = [e for e in self.executors_info if _pmm_mister.tiny_executor_info(e)]
         entries = [
@@ -394,14 +433,14 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             if getattr(getattr(e, "config", None), "tiny", None) is not None
             and e.config.tiny.cycle_id == coordinator.cycle_id
         ]
-        if entries:
-            self._tiny_seen_cycles.add(coordinator.cycle_id)
         filled = [e for e in entries if self._tiny_decimal(e.custom_info, "tiny_filled_amount") > 0]
         if filled and coordinator.state in {
-                TinyState.ENTRY_ACTIVE, TinyState.ENTRY_CLOSING, TinyState.DUAL_EXIT}:
+                TinyState.ENTRY_ACTIVE, TinyState.ENTRY_CLOSING,
+                TinyState.TP_ACTIVE, TinyState.DUAL_EXIT}:
             if coordinator.state == TinyState.ENTRY_ACTIVE:
                 coordinator.note_entry_filled()
-            if len({e.config.tiny.side for e in filled}) == 2:
+            both_filled = len({e.config.tiny.side for e in filled}) == 2
+            if both_filled and not self._tiny_cycle_complete(entries, TinyState.DUAL_EXIT):
                 coordinator.state = TinyState.DUAL_EXIT
             by_side = {e.config.tiny.side: e for e in entries}
             pending = [e for e in entries if not e.custom_info.get("tiny_entry_finished", False)]
@@ -419,17 +458,23 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 and all(not e.is_active or e.is_done for e in entries)):
             # Ordinary unfilled L1 recreation has no Tiny cooldown.
             coordinator.state = TinyState.WAIT_L1
+            self._prune_retired_tiny_parents(coordinator.cycle_id)
 
         if self._tiny_cycle_complete(entries, coordinator.state):
             coordinator.note_tp_closed(
                 coordinator.cycle_id, now, self.config.tiny_cooldown_time
             )
+            self._prune_retired_tiny_parents(coordinator.cycle_id)
 
         tp_views = [view for view in (self._tiny_tp_view(e) for e in all_tiny) if view is not None]
         if coordinator.state == TinyState.DUAL_EXIT:
             return actions
         if any(e.is_active and self._tiny_decimal(e.custom_info, "remaining_position_amount") > 0
                for e in all_tiny) and not tp_views:
+            return actions
+        if band is None or not allow_create:
+            if tp_views and coordinator.state in {TinyState.ENTRY_CLOSING, TinyState.TP_ACTIVE}:
+                coordinator.state = TinyState.TP_ACTIVE
             return actions
 
         budget_allowed = not OrderBudgetGuard.is_paused(self.config.id, now)
@@ -445,7 +490,6 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             coordinator.state = TinyState.WAIT_L1
             coordinator.cycle_id = None
             return actions
-        self._tiny_seen_cycles.add(coordinator.cycle_id)
         actions.extend([
             CreateExecutorAction(controller_id=self.config.id, executor_config=buy),
             CreateExecutorAction(controller_id=self.config.id, executor_config=sell),
@@ -460,14 +504,18 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 action.executor_id for action in actions
                 if isinstance(action, StopExecutorAction)
             }
-            band = self._tiny_band_for_l1(actions, stopped)
-            if band is None:
-                return actions
+            complete_band = self._tiny_band_for_l1(actions, stopped)
+            monitoring_band = self._tiny_monitoring_band(actions, stopped, complete_band)
             reference_price = Decimal(str(self.processed_data.get("reference_price", 0)))
-            if not reference_price.is_finite() or reference_price <= 0:
-                return actions
+            allow_create = (
+                complete_band is not None
+                and reference_price.is_finite() and reference_price > 0
+            )
             actions.extend(self.tiny_actions_for_l1(
-                band, reference_price, self.market_data_provider.time()
+                monitoring_band,
+                reference_price,
+                self.market_data_provider.time(),
+                allow_create=allow_create,
             ))
         except Exception as error:
             # Tiny is subordinate to L1: a Tiny failure must not suppress L1 actions.
