@@ -41,3 +41,11 @@ loss_exit_cooldown_seconds: 60
 loss_exit_activation_delay_seconds: 300
 tp_order_distance_tolerance_pct: '0.001'
 no_budget_tp_cancel_distance_pct: '0'
+tiny_enabled: false
+tiny_buy_spread: '0.001'
+tiny_sell_spread: '0.001'
+tiny_buy_amount_quote: '10'
+tiny_sell_amount_quote: '10'
+tiny_take_profit: '0.004'
+tiny_cooldown_time: 300
+tiny_order_type: LIMIT_MAKER

@@ -8,7 +8,7 @@ from typing import List, Optional
 from pydantic import Field, field_validator, model_validator
 
 from controllers.generic import pmm_mister as _pmm_mister
-from hummingbot.core.data_type.common import PriceType, TradeType
+from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
 from hummingbot.strategy_v2.controllers.executor_recovery import ExecutorRecoveryStore
 from hummingbot.strategy_v2.controllers.loss_exit_recovery import LossExitRecoveryStore
 from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
@@ -53,6 +53,14 @@ class PMMisterLossExitConfig(_pmm_mister.PMMisterConfig):
     no_budget_tp_cancel_distance_pct: Decimal = Field(
         default=Decimal("0"), ge=0, json_schema_extra={"is_updatable": True}
     )
+    tiny_enabled: bool = Field(default=False, json_schema_extra={"is_updatable": True})
+    tiny_buy_spread: Decimal = Field(default=Decimal("0.001"), gt=0)
+    tiny_sell_spread: Decimal = Field(default=Decimal("0.001"), gt=0)
+    tiny_buy_amount_quote: Decimal = Field(default=Decimal("10"), gt=0)
+    tiny_sell_amount_quote: Decimal = Field(default=Decimal("10"), gt=0)
+    tiny_take_profit: Decimal = Field(default=Decimal("0.004"), gt=0)
+    tiny_cooldown_time: int = Field(default=300, ge=0)
+    tiny_order_type: OrderType = Field(default=OrderType.LIMIT_MAKER)
 
     @field_validator("loss_exit_trigger_pct", mode="before")
     @classmethod
@@ -74,6 +82,25 @@ class PMMisterLossExitConfig(_pmm_mister.PMMisterConfig):
         if not self.take_profit_order_type.is_limit_type():
             raise ValueError("loss_exit requires take_profit_order_type LIMIT or LIMIT_MAKER")
         return self
+
+    @model_validator(mode="after")
+    def validate_tiny(self):
+        if not self.tiny_enabled:
+            return self
+        if not self.buy_spreads or not self.sell_spreads:
+            raise ValueError("Tiny requires L1 buy and sell spreads")
+        if self.tiny_buy_spread >= Decimal(str(self.buy_spreads[0])):
+            raise ValueError("tiny_buy_spread must be smaller than L1")
+        if self.tiny_sell_spread >= Decimal(str(self.sell_spreads[0])):
+            raise ValueError("tiny_sell_spread must be smaller than L1")
+        if not self.tiny_order_type.is_limit_type():
+            raise ValueError("tiny_order_type must be LIMIT or LIMIT_MAKER")
+        return self
+
+    def tiny_price(self, reference_price: Decimal, side: TradeType) -> Decimal:
+        spread = self.tiny_buy_spread if side == TradeType.BUY else self.tiny_sell_spread
+        multiplier = Decimal("1") - spread if side == TradeType.BUY else Decimal("1") + spread
+        return reference_price * multiplier
 
 
 class PMMisterLossExit(_pmm_mister.PMMister):
