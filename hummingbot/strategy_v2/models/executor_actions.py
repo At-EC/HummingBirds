@@ -29,6 +29,12 @@ class StopExecutorAction(ExecutorAction):
     keep_position: Optional[bool] = False
 
 
+class FinishTinyEntryAction(ExecutorAction):
+    """Finish one Tiny entry without closing its filled position."""
+    executor_id: str
+    cycle_id: str
+
+
 class StoreExecutorAction(ExecutorAction):
     """
     Action to store an executor.

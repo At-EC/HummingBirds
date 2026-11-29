@@ -76,6 +76,11 @@ class PositionExecutor(ExecutorBase):
         self._failed_orders: List[TrackedOrder] = []
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
+        self._tiny_entry_finished = False
+        self._tiny_filled_amount = Decimal("0")
+        self._tiny_filled_quote = Decimal("0")
+        self._tiny_fill_ids = set()
+
         self._total_executed_amount_backup: Decimal = Decimal("0")
 
         loss_exit_config = config.triple_barrier_config.loss_exit
@@ -624,6 +629,19 @@ class PositionExecutor(ExecutorBase):
             self.close_type = CloseType.EXPIRED
             self.stop()
 
+    def finish_tiny_entry(self, cycle_id: str) -> bool:
+        if self.config.tiny is None or self.config.tiny.cycle_id != cycle_id:
+            return False
+        if self._tiny_entry_finished:
+            return True
+        self._tiny_entry_finished = True
+        if self._tiny_filled_amount == 0 and self.open_filled_amount == 0:
+            self.close_type = CloseType.COMPLETED
+            self._status = RunnableStatus.SHUTTING_DOWN
+        if self._open_order and self._open_order.order and self._open_order.order.is_open:
+            self.cancel_open_order()
+        return True
+
     def control_open_order(self):
         """
         This method is responsible for controlling the open order. It checks if the open order is not placed and if the
@@ -631,6 +649,8 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        if self._tiny_entry_finished:
+            return
         if not self._open_order:
             if self._is_within_activation_bounds(self.config.entry_price, self.config.side,
                                                  self.config.triple_barrier_config.open_order_type):
@@ -1040,6 +1060,13 @@ class PositionExecutor(ExecutorBase):
                     fee=event.trade_fee,
                 ))
         self.update_tracked_orders_with_order_id(event.order_id)
+        if (self.config.tiny is not None and self._open_order is not None
+                and event.order_id == self._open_order.order_id):
+            fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
+            if fill_id not in self._tiny_fill_ids:
+                self._tiny_fill_ids.add(fill_id)
+                self._tiny_filled_amount += event.amount
+                self._tiny_filled_quote += event.amount * event.price
         is_exit_fill = event.order_id in self._loss_exit_orders
         is_risk_close_fill = (self._close_order is not None
                               and event.order_id == self._close_order.order_id)
@@ -1193,6 +1220,12 @@ class PositionExecutor(ExecutorBase):
             "no_budget_tp_cancel_requested": self._no_budget_tp_cancel_requested,
             "recovery_adopted": self._recovery_adopted,
         }
+        if self.config.tiny is not None:
+            info.update({
+                "tiny_entry_finished": self._tiny_entry_finished,
+                "tiny_filled_amount": self._tiny_filled_amount,
+                "tiny_cost_quote": self._tiny_filled_quote,
+            })
         if self._loss_exit is not None:
             info.update({
                 "loss_exit_state": self._loss_exit.state.value,

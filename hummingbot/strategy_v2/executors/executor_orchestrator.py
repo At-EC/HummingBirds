@@ -28,6 +28,7 @@ from hummingbot.strategy_v2.models.executor_actions import (
     CancelTakeProfitAction,
     CreateExecutorAction,
     ExecutorAction,
+    FinishTinyEntryAction,
     StopExecutorAction,
     StoreExecutorAction,
 )
@@ -547,12 +548,27 @@ class ExecutorOrchestrator:
             self.cancel_take_profit_for_no_budget(action)
         elif isinstance(action, ActivateLossExitAction):
             self.activate_loss_exit(action)
+        elif isinstance(action, FinishTinyEntryAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.finish_tiny_entry(action.cycle_id)
         elif isinstance(action, CreateExecutorAction):
             self.create_executor(action)
         elif isinstance(action, StopExecutorAction):
             self.stop_executor(action)
         elif isinstance(action, StoreExecutorAction):
             self.store_executor(action)
+
+    def _get_position_executor(self, controller_id: str, executor_id: str) -> PositionExecutor:
+        executor = next(
+            (item for item in self.active_executors.get(controller_id, [])
+             if item.config.id == executor_id),
+            None,
+        )
+        if executor is None:
+            raise ValueError(f"PositionExecutor {executor_id} not found for controller {controller_id}.")
+        if not isinstance(executor, PositionExecutor):
+            raise ValueError(f"Executor {executor_id} is {type(executor).__name__}, not PositionExecutor.")
+        return executor
 
     def cancel_take_profit_for_no_budget(self, action: CancelTakeProfitAction):
         executor = next(
