@@ -28,6 +28,11 @@ from hummingbot.strategy_v2.executors.position_executor.loss_exit import (
     calculate_loss_exit_price,
     calculate_loss_pct,
 )
+from hummingbot.strategy_v2.executors.position_executor.tiny import (
+    TinyExitLot,
+    TinyMergeReceipt,
+    allocate_exit_fill,
+)
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -73,6 +78,8 @@ class PositionExecutor(ExecutorBase):
         self._open_order: Optional[TrackedOrder] = None
         self._close_order: Optional[TrackedOrder] = None
         self._take_profit_limit_order: Optional[TrackedOrder] = None
+        self._last_take_profit_order_amount = Decimal("0")
+        self._last_take_profit_order_price: Optional[Decimal] = None
         self._failed_orders: List[TrackedOrder] = []
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
@@ -82,6 +89,32 @@ class PositionExecutor(ExecutorBase):
         self._tiny_filled_amount = Decimal("0")
         self._tiny_filled_quote = Decimal("0")
         self._tiny_fill_ids = set()
+
+        # Source-side Tiny merge state. A ready receipt is published only after
+        # the original Tiny TP reaches a terminal cancellation and its fills are reconciled.
+        self._tiny_merge_pending = False
+        self._tiny_merge_id: Optional[str] = None
+        self._tiny_merge_order_id: Optional[str] = None
+        self._tiny_merge_take_profit_price: Optional[Decimal] = None
+        self._tiny_merge_ready = False
+        self._tiny_merge_completed = False
+        self._tiny_merge_finalized = False
+        self._tiny_merge_restored = False
+        self._tiny_merge_reconciled = False
+        self._tiny_merge_remaining_amount = Decimal("0")
+        self._tiny_merge_cost_basis = Decimal("0")
+        self._tiny_merge_fill_checkpoint: List[str] = []
+        self._tiny_exit_fill_events: Dict[tuple, OrderFilledEvent] = {}
+        self._tiny_merge_reconciliation_required = False
+
+        # Target-side virtual lots and the one in-flight L1 TP replacement.
+        self.merged_exit_lots: Dict[str, TinyExitLot] = {}
+        self._applied_tiny_merge_ids = set()
+        self._pending_l1_merge: Optional[TinyMergeReceipt] = None
+        self._pending_l1_merge_order_id: Optional[str] = None
+        self._pending_l1_merge_cost_quote = Decimal("0")
+        self._merged_exit_fill_ids = set()
+        self._merged_exit_order_fees: Dict[str, Decimal] = {}
 
         self._total_executed_amount_backup: Decimal = Decimal("0")
 
@@ -173,12 +206,18 @@ class PositionExecutor(ExecutorBase):
         return self._loss_exit_filled_amount, filled_quote
 
     @property
+    def _l1_exit_lot(self) -> Optional[TinyExitLot]:
+        return next((lot for lot in self.merged_exit_lots.values() if lot.cycle_id is None), None)
+
+    @property
     def amount_to_close(self) -> Decimal:
         """
         Get the amount to close the position.
 
         :return: The amount to close the position.
         """
+        if self.merged_exit_lots:
+            return sum((lot.remaining_amount for lot in self.merged_exit_lots.values()), Decimal("0"))
         if (self._loss_exit is not None
                 and self._loss_exit.state in (LossExitState.ACTIVATING, LossExitState.ACTIVE)):
             filled_amount, _ = self._reconcile_loss_exit_fill_ledger()
@@ -201,6 +240,9 @@ class PositionExecutor(ExecutorBase):
 
         :return: The filled amount of the close order if it exists, otherwise 0.
         """
+        if self.merged_exit_lots:
+            lot = self._l1_exit_lot
+            return lot.exited_amount if lot is not None else Decimal("0")
         if self._loss_exit_activated:
             filled_amount, _ = self._reconcile_loss_exit_fill_ledger()
             return filled_amount
@@ -213,6 +255,9 @@ class PositionExecutor(ExecutorBase):
 
         :return: The filled amount of the close order if it exists, otherwise 0.
         """
+        if self.merged_exit_lots:
+            lot = self._l1_exit_lot
+            return lot.exit_quote if lot is not None else Decimal("0")
         if self._loss_exit_activated:
             _, filled_quote = self._reconcile_loss_exit_fill_ledger()
             return filled_quote
@@ -343,6 +388,19 @@ class PositionExecutor(ExecutorBase):
 
         :return: The trade pnl in quote asset.
         """
+        if self.merged_exit_lots:
+            lot = self._l1_exit_lot
+            if lot is None:
+                return Decimal("0")
+            original_amount = lot.remaining_amount + lot.exited_amount
+            if original_amount <= 0:
+                return Decimal("0")
+            exited_cost = lot.entry_quote * lot.exited_amount / original_amount
+            remaining_cost = lot.entry_quote - exited_cost
+            remaining_exit_value = self.current_market_price * lot.remaining_amount
+            if self.config.side == TradeType.BUY:
+                return (lot.exit_quote - exited_cost) + (remaining_exit_value - remaining_cost)
+            return (exited_cost - lot.exit_quote) + (remaining_cost - remaining_exit_value)
         return self.trade_pnl_pct * self.open_filled_amount * self.entry_price
 
     def get_net_pnl_quote(self) -> Decimal:
@@ -359,6 +417,10 @@ class PositionExecutor(ExecutorBase):
 
         :return: The cumulative fees in quote asset.
         """
+        if self.merged_exit_lots:
+            lot = self._l1_exit_lot
+            entry_fees = self._open_order.cum_fees_quote if self._open_order is not None else Decimal("0")
+            return entry_fees + (lot.fees_quote if lot is not None else Decimal("0"))
         orders = [
             self._open_order,
             self._close_order,
@@ -689,6 +751,289 @@ class PositionExecutor(ExecutorBase):
             self.cancel_open_order()
         return True
 
+    def _record_tiny_exit_fill_event(self, event: OrderFilledEvent):
+        tracked = self._take_profit_limit_order
+        if (self.config.tiny is None or tracked is None
+                or tracked.order_id != event.order_id):
+            return
+        fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
+        self._tiny_exit_fill_events.setdefault((event.order_id, fill_id), event)
+
+    def _publish_tiny_merge_receipt(self, tracked: TrackedOrder):
+        if (not self._tiny_merge_pending or self._tiny_merge_reconciled
+                or tracked.order_id != self._tiny_merge_order_id):
+            return
+        order = tracked.order
+        order_fills = getattr(order, "order_fills", None) if order is not None else None
+        events = {fill_id: event for (order_id, fill_id), event in self._tiny_exit_fill_events.items()
+                  if order_id == tracked.order_id}
+        filled_base = Decimal("0")
+        filled_quote = Decimal("0")
+        checkpoint = set(events)
+        if isinstance(order_fills, dict) and order_fills:
+            for fill_id, fill in order_fills.items():
+                filled_base += fill.fill_base_amount
+                filled_quote += fill.fill_quote_amount
+                checkpoint.add(fill_id)
+            for fill_id, event in events.items():
+                if fill_id not in order_fills:
+                    filled_base += event.amount
+                    filled_quote += event.amount * event.price
+        else:
+            filled_base = tracked.executed_amount_base
+            filled_quote = tracked.executed_amount_quote
+            if filled_base > 0 and filled_quote == 0:
+                price = tracked.average_executed_price or tracked.price
+                filled_quote = filled_base * price
+            if filled_base == 0:
+                for event in events.values():
+                    filled_base += event.amount
+                    filled_quote += event.amount * event.price
+        if order is not None and order.is_filled:
+            filled_base = max(filled_base, order.amount)
+            filled_quote = max(filled_quote, order.amount * tracked.price)
+
+        remaining = max(self._tiny_filled_amount - filled_base, Decimal("0"))
+        self._tiny_merge_remaining_amount = remaining
+        self._tiny_merge_cost_basis = (
+            self._tiny_filled_quote * remaining / self._tiny_filled_amount
+            if self._tiny_filled_amount > 0 else Decimal("0")
+        )
+        self._tiny_merge_fill_checkpoint = sorted(checkpoint)
+        self._tiny_merge_ready = remaining > 0
+        self._tiny_merge_completed = remaining == 0
+        self._tiny_merge_reconciled = True
+
+    def prepare_tiny_merge(self, cycle_id: str, merge_id: str) -> bool:
+        if (self.config.tiny is None or self.config.tiny.cycle_id != cycle_id
+                or not merge_id or self._tiny_merge_finalized or self._tiny_merge_completed):
+            return False
+        if self._tiny_merge_pending:
+            return self._tiny_merge_id == merge_id
+        tracked = self._take_profit_limit_order
+        if tracked is None or not tracked.is_open or self._tiny_merge_reconciliation_required:
+            return False
+        self._tiny_merge_pending = True
+        self._tiny_merge_id = merge_id
+        self._tiny_merge_order_id = tracked.order_id
+        self._tiny_merge_take_profit_price = tracked.price
+        try:
+            self.cancel_take_profit()
+        except Exception as error:
+            self._tiny_merge_reconciliation_required = True
+            self.logger().error(f"Tiny TP cancellation result is unknown; reconciliation required: {error}")
+            return False
+        return True
+
+    def finalize_tiny_merge(self, cycle_id: str, merge_id: str) -> bool:
+        if (self.config.tiny is None or self.config.tiny.cycle_id != cycle_id
+                or not self._tiny_merge_pending or not self._tiny_merge_ready
+                or self._tiny_merge_id != merge_id or self._tiny_merge_finalized
+                or self._tiny_merge_reconciliation_required):
+            return False
+        self._tiny_merge_finalized = True
+        self._tiny_merge_pending = False
+        self._tiny_merge_ready = False
+        self.close_type = CloseType.COMPLETED
+        self.close_timestamp = self._strategy.current_timestamp
+        self.stop()
+        return True
+
+    def restore_tiny_exit(self, cycle_id: str) -> bool:
+        if (self.config.tiny is None or self.config.tiny.cycle_id != cycle_id
+                or not self._tiny_merge_pending or not self._tiny_merge_ready
+                or self._tiny_merge_finalized or self._tiny_merge_reconciliation_required
+                or self._tiny_merge_remaining_amount <= 0
+                or self._tiny_merge_take_profit_price is None
+                or self._take_profit_limit_order is not None):
+            return False
+        try:
+            self.place_take_profit_limit_order(
+                amount=self._tiny_merge_remaining_amount,
+                price=self._tiny_merge_take_profit_price,
+            )
+        except Exception as error:
+            self._tiny_merge_reconciliation_required = True
+            self.logger().error(f"Tiny TP restoration result is unknown; reconciliation required: {error}")
+            return False
+        if self._take_profit_limit_order is None:
+            return False
+        self._tiny_merge_pending = False
+        self._tiny_merge_ready = False
+        self._tiny_merge_restored = True
+        return True
+
+    def _current_l1_exit_totals(self):
+        filled_base = Decimal("0")
+        filled_quote = Decimal("0")
+        fees_quote = Decimal("0")
+        orders = {}
+        for tracked in (self._close_order, self._take_profit_limit_order):
+            if tracked is not None:
+                orders[tracked.order_id or id(tracked)] = tracked
+        for tracked in orders.values():
+            order = tracked.order
+            order_fills = getattr(order, "order_fills", None) if order is not None else None
+            if isinstance(order_fills, dict) and order_fills:
+                for fill in order_fills.values():
+                    filled_base += fill.fill_base_amount
+                    filled_quote += fill.fill_quote_amount
+            else:
+                amount = tracked.executed_amount_base
+                quote = tracked.executed_amount_quote
+                if amount > 0 and quote == 0:
+                    price = tracked.average_executed_price or tracked.price or self.config.entry_price
+                    quote = amount * price
+                filled_base += amount
+                filled_quote += quote
+            fees_quote += tracked.cum_fees_quote
+        return filled_base, filled_quote, fees_quote
+
+    def merge_tiny_position(self, merge_id: str, cycle_id: str, source_executor_id: str,
+                            remaining_amount: Decimal, cost_quote: Decimal) -> bool:
+        # This guard must stay first: duplicate actions cannot even inspect or cancel the TP.
+        if merge_id in self._applied_tiny_merge_ids:
+            return False
+        if self._pending_l1_merge is not None:
+            return False
+        if (self.config.tiny is not None or not merge_id or not cycle_id or not source_executor_id
+                or source_executor_id in self.merged_exit_lots
+                or not remaining_amount.is_finite() or remaining_amount <= 0
+                or not cost_quote.is_finite() or cost_quote < 0
+                or self._tiny_merge_reconciliation_required or self._loss_exit_activated
+                or self.close_type == CloseType.TAKE_PROFIT):
+            return False
+        tracked = self._take_profit_limit_order
+        if (tracked is None
+                or (tracked.order is not None and not tracked.is_open)
+                or (tracked.order is None and self._last_take_profit_order_amount <= 0)):
+            return False
+
+        if not self.merged_exit_lots:
+            filled_base, filled_quote, fees_quote = self._current_l1_exit_totals()
+            entry_amount = self.open_filled_amount
+            if entry_amount > 0:
+                l1_remaining = max(entry_amount - filled_base, Decimal("0"))
+                l1_entry_quote = self.open_filled_amount_quote
+            else:
+                tp_amount = (tracked.order.amount if tracked.order is not None
+                             else self._last_take_profit_order_amount)
+                l1_remaining = max(tp_amount - filled_base, Decimal("0"))
+                l1_entry_quote = self.config.entry_price * (l1_remaining + filled_base)
+            if l1_remaining <= 0:
+                return False
+            self.merged_exit_lots[self.config.id] = TinyExitLot(
+                lot_id=self.config.id,
+                cycle_id=None,
+                entry_quote=l1_entry_quote,
+                remaining_amount=l1_remaining,
+                side=self.config.side,
+                exited_amount=filled_base,
+                exit_quote=filled_quote,
+                fees_quote=fees_quote,
+            )
+            order_fills = getattr(tracked.order, "order_fills", None)
+            if isinstance(order_fills, dict):
+                self._merged_exit_fill_ids.update(
+                    (tracked.order_id, fill_id) for fill_id in order_fills
+                )
+            self._merged_exit_order_fees[tracked.order_id] = tracked.cum_fees_quote
+        if self.amount_to_close <= 0:
+            return False
+
+        self._pending_l1_merge = TinyMergeReceipt(
+            merge_id=merge_id,
+            cycle_id=cycle_id,
+            source_executor_id=source_executor_id,
+            amount=remaining_amount,
+            price=(tracked.price if tracked.price is not None else self._last_take_profit_order_price),
+        )
+        self._pending_l1_merge_order_id = tracked.order_id
+        self._pending_l1_merge_cost_quote = cost_quote
+        try:
+            self.cancel_take_profit()
+        except Exception as error:
+            self._tiny_merge_reconciliation_required = True
+            self.logger().error(f"L1 TP merge cancellation result is unknown; reconciliation required: {error}")
+            return False
+        return True
+
+    def _place_pending_l1_merge(self):
+        receipt = self._pending_l1_merge
+        if receipt is None or self._tiny_merge_reconciliation_required:
+            return
+        self.merged_exit_lots[receipt.source_executor_id] = TinyExitLot(
+            lot_id=receipt.source_executor_id,
+            cycle_id=receipt.cycle_id,
+            entry_quote=self._pending_l1_merge_cost_quote,
+            remaining_amount=receipt.amount,
+            side=self.config.side,
+        )
+        try:
+            self.place_take_profit_limit_order(amount=self.amount_to_close, price=receipt.price)
+        except Exception as error:
+            self._tiny_merge_reconciliation_required = True
+            self.logger().error(f"Merged L1 TP creation result is unknown; reconciliation required: {error}")
+            return
+        if self._take_profit_limit_order is None:
+            self._tiny_merge_reconciliation_required = True
+            return
+        self._applied_tiny_merge_ids.add(receipt.merge_id)
+        self._pending_l1_merge = None
+        self._pending_l1_merge_order_id = None
+
+    def _allocate_merged_exit_fill(self, order_id: str, fill_id: str, amount: Decimal,
+                                   quote: Decimal, fees: Decimal):
+        if not self.merged_exit_lots or amount <= 0:
+            return
+        fill_key = (order_id, fill_id)
+        if fill_key in self._merged_exit_fill_ids:
+            return
+        try:
+            allocate_exit_fill(self.merged_exit_lots, amount, quote, fees)
+        except ValueError as error:
+            self._tiny_merge_reconciliation_required = True
+            self.logger().error(f"Merged exit fill reconciliation required: {error}")
+            return
+        self._merged_exit_fill_ids.add(fill_key)
+        self._merged_exit_order_fees[order_id] = self._merged_exit_order_fees.get(order_id, Decimal("0")) + fees
+
+    def _record_merged_exit_fill_event(self, event: OrderFilledEvent):
+        tracked = self._take_profit_limit_order
+        if tracked is None or tracked.order_id != event.order_id:
+            return
+        fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
+        quote_asset = self.config.trading_pair.split("-")[1]
+        fees = event.trade_fee.fee_amount_in_token(
+            self.config.trading_pair, event.price, event.amount, quote_asset
+        )
+        self._allocate_merged_exit_fill(
+            event.order_id, fill_id, event.amount, event.amount * event.price, fees
+        )
+
+    def _reconcile_merged_exit_order(self, tracked: TrackedOrder):
+        if not self.merged_exit_lots or tracked is None:
+            return
+        order = tracked.order
+        order_fills = getattr(order, "order_fills", None) if order is not None else None
+        if isinstance(order_fills, dict):
+            quote_asset = self.config.trading_pair.split("-")[1]
+            for fill_id, fill in order_fills.items():
+                fees = fill.fee.fee_amount_in_token(
+                    self.config.trading_pair, fill.fill_price, fill.fill_base_amount, quote_asset
+                )
+                self._allocate_merged_exit_fill(
+                    tracked.order_id, fill_id, fill.fill_base_amount, fill.fill_quote_amount, fees
+                )
+        remaining = self.amount_to_close
+        if order is not None and order.is_filled and remaining > 0:
+            price = order.average_executed_price or tracked.price
+            allocated_fees = self._merged_exit_order_fees.get(tracked.order_id, Decimal("0"))
+            fees = max(tracked.cum_fees_quote - allocated_fees, Decimal("0"))
+            self._allocate_merged_exit_fill(
+                tracked.order_id, f"{tracked.order_id}:terminal", remaining, remaining * price, fees
+            )
+
     def control_open_order(self):
         """
         This method is responsible for controlling the open order. It checks if the open order is not placed and if the
@@ -781,6 +1126,8 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         if self.config.tiny is not None and self._tiny_entry_finished:
+            if self._tiny_merge_pending or self._tiny_merge_finalized:
+                return
             if (self._tiny_filled_amount > 0
                     and self.config.triple_barrier_config.take_profit_order_type.is_limit_type()
                     and self.open_filled_amount >= self.trading_rules.min_order_size
@@ -871,6 +1218,8 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        if self._pending_l1_merge is not None or self._tiny_merge_reconciliation_required:
+            return
         if self._loss_exit is not None:
             self._update_loss_exit_state()
             if self._loss_exit.state in (LossExitState.ACTIVATING, LossExitState.ACTIVE):
@@ -934,6 +1283,8 @@ class PositionExecutor(ExecutorBase):
             side=self.close_order_side,
         )
         self._take_profit_limit_order = TrackedOrder(order_id=order_id)
+        self._last_take_profit_order_amount = order_amount
+        self._last_take_profit_order_price = order_price
         self.logger().debug(f"Executor ID: {self.config.id} - Placing take profit order {order_id}")
 
     def renew_take_profit_order(self):
@@ -1126,6 +1477,8 @@ class PositionExecutor(ExecutorBase):
                     fee=event.trade_fee,
                 ))
         self.update_tracked_orders_with_order_id(event.order_id)
+        self._record_tiny_exit_fill_event(event)
+        self._record_merged_exit_fill_event(event)
         if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
             fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
             self._record_tiny_entry_fill(fill_id, event.amount, event.amount * event.price)
@@ -1162,6 +1515,13 @@ class PositionExecutor(ExecutorBase):
         if self.config.tiny is not None and event.order_id == self._tiny_entry_order_id:
             self._tiny_entry_terminal = True
             self._finalize_tiny_entry_if_ready()
+
+        tracked_exit = (self._take_profit_limit_order
+                        if self._take_profit_limit_order is not None
+                        and self._take_profit_limit_order.order_id == event.order_id else None)
+        if tracked_exit is not None:
+            self._reconcile_merged_exit_order(tracked_exit)
+            self._publish_tiny_merge_receipt(tracked_exit)
 
         historical_exit_order = self._loss_exit_orders.get(event.order_id)
         if historical_exit_order is not None:
@@ -1207,13 +1567,22 @@ class PositionExecutor(ExecutorBase):
             self._failed_orders.append(self._open_order)
             self._open_order = None
         if self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
+            cancelled_tp = self._take_profit_limit_order
+            self._reconcile_merged_exit_order(cancelled_tp)
+            self._publish_tiny_merge_receipt(cancelled_tp)
+            place_pending_merge = (
+                self._pending_l1_merge is not None
+                and self._pending_l1_merge_order_id == event.order_id
+            )
             if (self._loss_exit is not None and self._loss_exit.state == LossExitState.ACTIVE
                     and event.order_id in self._loss_exit_orders):
                 self._loss_exit.note_order_failure(self._strategy.current_timestamp)
                 self._loss_exit_last_error = "Active exit order cancelled externally; retry after cooldown"
-            self._failed_orders.append(self._take_profit_limit_order)
+            self._failed_orders.append(cancelled_tp)
             self._take_profit_limit_order = None
             self._loss_exit_cancel_requested = False
+            if place_pending_merge:
+                self._place_pending_l1_merge()
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
         """
@@ -1290,6 +1659,15 @@ class PositionExecutor(ExecutorBase):
             "held_position_orders": self._held_position_orders,
             "no_budget_tp_cancel_requested": self._no_budget_tp_cancel_requested,
             "recovery_adopted": self._recovery_adopted,
+            "merged_tiny_remaining_amount": sum(
+                (lot.remaining_amount for lot in self.merged_exit_lots.values() if lot.cycle_id is not None),
+                Decimal("0"),
+            ),
+            "merged_tiny_cycle_ids": [lot.cycle_id for lot in self.merged_exit_lots.values()
+                                      if lot.cycle_id is not None],
+            "merged_exit_lots": {lot_id: lot.model_dump() for lot_id, lot in self.merged_exit_lots.items()},
+            "pending_l1_merge": self._pending_l1_merge.model_dump() if self._pending_l1_merge else None,
+            "tiny_merge_reconciliation_required": self._tiny_merge_reconciliation_required,
         }
         if self.config.tiny is not None:
             info.update({
@@ -1301,6 +1679,17 @@ class PositionExecutor(ExecutorBase):
                 "tiny_entry_finished": self._tiny_entry_finished,
                 "tiny_filled_amount": self._tiny_filled_amount,
                 "tiny_cost_quote": self._tiny_filled_quote,
+                "tiny_merge_pending": self._tiny_merge_pending,
+                "tiny_merge_id": self._tiny_merge_id,
+                "tiny_merge_ready": self._tiny_merge_ready,
+                "tiny_merge_completed": self._tiny_merge_completed,
+                "tiny_merge_finalized": self._tiny_merge_finalized,
+                "tiny_merge_restored": self._tiny_merge_restored,
+                "tiny_merge_remaining_amount": self._tiny_merge_remaining_amount,
+                "tiny_merge_cost_basis": self._tiny_merge_cost_basis,
+                "tiny_merge_cost_quote": self._tiny_merge_cost_basis,
+                "tiny_merge_fill_checkpoint": list(self._tiny_merge_fill_checkpoint),
+                "tiny_merge_take_profit_price": self._tiny_merge_take_profit_price,
             })
         if self._loss_exit is not None:
             info.update({

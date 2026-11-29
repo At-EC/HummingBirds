@@ -28,7 +28,11 @@ from hummingbot.strategy_v2.models.executor_actions import (
     CancelTakeProfitAction,
     CreateExecutorAction,
     ExecutorAction,
+    FinalizeTinyMergeAction,
     FinishTinyEntryAction,
+    MergeTinyPositionAction,
+    PrepareTinyMergeAction,
+    RestoreTinyExitAction,
     StopExecutorAction,
     StoreExecutorAction,
 )
@@ -551,6 +555,17 @@ class ExecutorOrchestrator:
         elif isinstance(action, FinishTinyEntryAction):
             executor = self._get_position_executor(action.controller_id, action.executor_id)
             executor.finish_tiny_entry(action.cycle_id)
+        elif isinstance(action, PrepareTinyMergeAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.prepare_tiny_merge(action.cycle_id, action.merge_id)
+        elif isinstance(action, MergeTinyPositionAction):
+            self.merge_tiny_position(action)
+        elif isinstance(action, FinalizeTinyMergeAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.finalize_tiny_merge(action.cycle_id, action.merge_id)
+        elif isinstance(action, RestoreTinyExitAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.restore_tiny_exit(action.cycle_id)
         elif isinstance(action, CreateExecutorAction):
             self.create_executor(action)
         elif isinstance(action, StopExecutorAction):
@@ -569,6 +584,28 @@ class ExecutorOrchestrator:
         if not isinstance(executor, PositionExecutor):
             raise ValueError(f"Executor {executor_id} is {type(executor).__name__}, not PositionExecutor.")
         return executor
+
+    def merge_tiny_position(self, action: MergeTinyPositionAction):
+        target = self._get_position_executor(action.controller_id, action.executor_id)
+        source = self._get_position_executor(action.controller_id, action.source_executor_id)
+        tiny = source.config.tiny
+        if (target.config.tiny is not None or tiny is None
+                or tiny.cycle_id != action.cycle_id
+                or tiny.parent_l1_executor_id != target.config.id
+                or not source._tiny_merge_ready
+                or source._tiny_merge_id != action.merge_id):
+            self.logger().error(
+                f"Tiny merge rejected: source {action.source_executor_id} is not ready for "
+                f"cycle {action.cycle_id} and parent {target.config.id}."
+            )
+            return
+        target.merge_tiny_position(
+            merge_id=action.merge_id,
+            cycle_id=action.cycle_id,
+            source_executor_id=action.source_executor_id,
+            remaining_amount=action.remaining_amount,
+            cost_quote=action.cost_quote,
+        )
 
     def cancel_take_profit_for_no_budget(self, action: CancelTakeProfitAction):
         executor = next(
