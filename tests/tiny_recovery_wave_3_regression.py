@@ -69,10 +69,12 @@ def coordinator_for(payload, snapshots):
     return directory, coordinator, adapter
 
 
-def test_wave_3_terminal_tiny_entry_with_active_tp_restores_old_complete_snapshot():
+def test_wave_3_terminal_tiny_entry_with_active_tp_restores_complete_marked_snapshot():
     original = make_tiny_with_tp()
     cancel_entry(original)
-    record = remove_wave_3_fields(original.snapshot_recovery_state())
+    record = original.snapshot_recovery_state()
+    assert record["tiny_exit_history_version"] == 1
+    assert record["tiny_exit_history_complete"] is True
     assert record["open_order"] is None
     assert record["tiny_runtime"]["entry_terminal"] is True
     assert record["tiny_runtime"]["filled_amount"] == "0.6"

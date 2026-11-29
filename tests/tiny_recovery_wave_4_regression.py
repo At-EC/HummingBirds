@@ -21,10 +21,11 @@ from tiny_recovery_wave_3_regression import (
 from tiny_recovery_wave_3_regression import coordinator_for
 
 
-def strip_to_legacy(record, preserve_fees=False):
-    record.pop("tiny_historical_exit_orders", None)
-    record.pop("tiny_exit_history_version", None)
-    record.pop("tiny_exit_history_complete", None)
+def strip_to_legacy(record, preserve_fees=False, keep_marker=False):
+    if not keep_marker:
+        record.pop("tiny_historical_exit_orders", None)
+        record.pop("tiny_exit_history_version", None)
+        record.pop("tiny_exit_history_complete", None)
     for field in ("open_order", "take_profit_order", "close_order"):
         order = record.get(field)
         if order is not None:
@@ -69,23 +70,27 @@ def test_wave_4_legacy_history_without_checkpoint_or_typed_records_blocks():
     restored._strategy.cancel.assert_not_called()
 
 
-def test_wave_4_complete_current_only_legacy_tp_remains_compatible():
+def test_wave_5_unmarked_current_only_legacy_tp_blocks_conservatively():
     original = make_tiny_with_tp()
     cancel_entry(original)
     fill_order(original, "tp-order", "0.2", "105", "current-only-fill", TradeType.SELL)
     record = strip_to_legacy(original.snapshot_recovery_state())
-    snapshots = snapshots_for(record)
     restored = restored_tiny(original)
-    directory, coordinator, adapter = coordinator_for(record, snapshots)
-    try:
-        asyncio.run(coordinator.reconcile([restored]))
-    finally:
-        directory.cleanup()
 
-    assert coordinator.state == "READY"
-    assert restored._take_profit_limit_order.order_id == "tp-order"
-    assert restored.amount_to_close == Decimal("0.4")
-    adapter.fetch_order_snapshot.assert_called_once_with("tp-order")
+    with tempfile.TemporaryDirectory() as directory:
+        store = ExecutorRecoveryStore("bot-a", Path(directory))
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        store.path.write_text(json.dumps(payload_for(record)), encoding="utf-8")
+        adapter = MagicMock()
+        adapter.fetch_order_snapshot = AsyncMock(
+            side_effect=lambda order_id: snapshots_for(record)[order_id]
+        )
+        adapter.fetch_open_order_ids = AsyncMock(return_value={"tp-order"})
+        coordinator = RecoveryCoordinator(store, lambda: adapter, ExecutorRuntimeRestorer)
+        asyncio.run(coordinator.reconcile([restored]))
+
+    assert coordinator.state == "BLOCKED"
+    assert "history" in coordinator.diagnostics()["error"].lower()
     restored._strategy.buy.assert_not_called()
     restored._strategy.sell.assert_not_called()
     restored._strategy.cancel.assert_not_called()
@@ -100,7 +105,7 @@ def test_wave_4_legacy_aggregate_baseline_combines_only_new_detailed_fills():
     record["take_profit_order"]["fees_quote"] = str(
         original._take_profit_limit_order.cum_fees_quote
     )
-    record = strip_to_legacy(record, preserve_fees=True)
+    record = strip_to_legacy(record, preserve_fees=True, keep_marker=True)
     assert record["take_profit_order"]["fill_checkpoint"]["trade_ids"] == ["legacy-fill"]
     restored = restored_tiny(original)
     ExecutorRuntimeRestorer.restore(restored, record, snapshots_for(record))

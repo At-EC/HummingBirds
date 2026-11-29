@@ -453,6 +453,12 @@ class ExecutorRuntimeRestorer:
                 snapshots: dict[str, RecoveredOrderSnapshot]) -> None:
         if record.get("executor_id") != executor.config.id:
             raise RecoveryBlocked("Executor ID mismatch")
+        if executor.config.tiny is not None and (
+            record.get("tiny_exit_history_version") != 1
+            or record.get("tiny_exit_history_complete") is not True
+            or not isinstance(record.get("tiny_historical_exit_orders"), list)
+        ):
+            raise RecoveryBlocked("Tiny complete-history marker/version is required")
         executor._recovery_adopted = bool(record.get("recovery_adopted", False))
         open_record = record.get("open_order")
         if open_record is None:

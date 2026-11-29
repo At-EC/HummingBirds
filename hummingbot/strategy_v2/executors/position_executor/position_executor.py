@@ -967,15 +967,43 @@ class PositionExecutor(ExecutorBase):
                     fees_quote += fill.fee.fee_amount_in_token(
                         self.config.trading_pair, fill.fill_price, fill.fill_base_amount, quote_asset
                     )
-            elif baseline is None:
+            else:
                 amount = tracked.executed_amount_base
                 quote = tracked.executed_amount_quote
                 if amount > 0 and quote == 0:
                     price = tracked.average_executed_price or tracked.price or self.config.entry_price
                     quote = amount * price
-                filled_base += amount
-                filled_quote += quote
-                fees_quote += tracked.cum_fees_quote
+                if baseline is None:
+                    filled_base += amount
+                    filled_quote += quote
+                    fees_quote += tracked.cum_fees_quote
+                else:
+                    new_aggregate_events = [
+                        (fill_id, event) for (order_id, fill_id), event in (fill_events or {}).items()
+                        if order_id == tracked.order_id and fill_id not in baseline_trade_ids
+                    ]
+                    event_fees = sum(
+                        (event.trade_fee.fee_amount_in_token(
+                            self.config.trading_pair, event.price, event.amount, quote_asset
+                        ) for _, event in new_aggregate_events),
+                        Decimal("0"),
+                    )
+                    current_fees = max(
+                        tracked.cum_fees_quote,
+                        baseline["fees_quote"] + event_fees,
+                    )
+                    base_delta = max(amount - baseline["filled_base"], Decimal("0"))
+                    quote_delta = max(quote - baseline["filled_quote"], Decimal("0"))
+                    fee_delta = max(current_fees - baseline["fees_quote"], Decimal("0"))
+                    filled_base += base_delta
+                    filled_quote += quote_delta
+                    fees_quote += fee_delta
+                    baseline["filled_base"] += base_delta
+                    baseline["filled_quote"] += quote_delta
+                    baseline["fees_quote"] += fee_delta
+                    new_trade_ids = {fill_id for fill_id, _ in new_aggregate_events}
+                    baseline_trade_ids.update(new_trade_ids)
+                    checkpoint.update(new_trade_ids)
         for (order_id, fill_id), event in (fill_events or {}).items():
             if fill_id in checkpoint:
                 continue
