@@ -696,6 +696,21 @@ class ExecutorOrchestrator:
             ]
             persist(snapshots)
 
+    def _resume_recovered_merges(self, controller_id: str, controller) -> None:
+        if getattr(controller, "recovery_state", None) != "READY":
+            return
+        for executor in list(self.active_executors.get(controller_id, [])):
+            if not getattr(executor, "_recovery_resume_pending_l1_merge", False):
+                continue
+            try:
+                executor._resume_recovered_l1_merge()
+            except Exception as error:
+                controller.mark_recovery_blocked(str(error))
+                self.logger().error(
+                    f"Recovered merge resume blocked for {executor.config.id}: {error}"
+                )
+                return
+
     def create_executor(self, action: CreateExecutorAction):
         """
         Create an executor based on the configuration in the action.
@@ -734,6 +749,7 @@ class ExecutorOrchestrator:
         self.active_executors[controller_id].append(executor)
         if recovery_data is not None:
             controller.complete_recovery_executor(executor_config.id)
+            self._resume_recovered_merges(controller_id, controller)
         # MarketsRecorder.get_instance().store_or_update_executor(executor)
         self.logger().debug(f"Created {type(executor).__name__} for controller {controller_id}")
 

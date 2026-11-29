@@ -336,7 +336,13 @@ class ExecutorRuntimeRestorer:
             loss_record.get("reconciliation_required", False)
         )
         cls._restore_tiny_ledgers(executor, record)
-        if executor._pending_l1_merge is not None and tp_record is not None:
+        executor._recovery_resume_pending_l1_merge = False
+        if executor._pending_l1_merge is not None:
+            if tp_record is None:
+                raise RecoveryBlocked("Pending Tiny merge requires its own TP record")
+            if (executor._pending_l1_merge_order_id
+                    != tp_record["client_order_id"]):
+                raise RecoveryBlocked("Pending Tiny merge order does not match its own TP")
             tp_status = snapshots[tp_record["client_order_id"]].status
             if tp_status == "FILLED":
                 raise RecoveryBlocked("Pending Tiny merge conflicts with filled parent TP")
@@ -347,7 +353,4 @@ class ExecutorRuntimeRestorer:
                 executor.close_timestamp = None
                 executor._status = RunnableStatus.RUNNING
                 executor._close_order = None
-                executor._place_pending_l1_merge()
-                if (executor._tiny_merge_reconciliation_required
-                        or executor._pending_l1_merge is not None):
-                    raise RecoveryBlocked("Unable to resume merged parent TP replacement")
+                executor._recovery_resume_pending_l1_merge = True

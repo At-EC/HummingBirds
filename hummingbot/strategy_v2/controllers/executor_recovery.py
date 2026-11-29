@@ -230,8 +230,14 @@ def _validate_lots(executor: dict) -> None:
         _decimal(pending.get("amount"), "pending merge amount", positive=True)
         _decimal(pending.get("price"), "pending merge price", positive=True)
         _decimal(executor.get("pending_l1_merge_cost_quote", 0), "pending merge cost quote")
-        if not executor.get("pending_l1_merge_order_id"):
+        pending_order_id = executor.get("pending_l1_merge_order_id")
+        if not pending_order_id:
             raise ValueError("pending merge order checkpoint is required")
+        take_profit = executor.get("take_profit_order")
+        if not isinstance(take_profit, dict):
+            raise ValueError("pending merge requires a non-null own TP record")
+        if take_profit.get("client_order_id") != pending_order_id:
+            raise ValueError("pending merge order checkpoint must exactly match its own TP")
 
 
 def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:

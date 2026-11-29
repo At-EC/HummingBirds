@@ -114,6 +114,7 @@ class PositionExecutor(ExecutorBase):
         self._pending_l1_merge: Optional[TinyMergeReceipt] = None
         self._pending_l1_merge_order_id: Optional[str] = None
         self._pending_l1_merge_cost_quote = Decimal("0")
+        self._recovery_resume_pending_l1_merge = False
         self._merged_exit_fill_ids = set()
         self._merged_exit_order_fees: Dict[str, Decimal] = {}
 
@@ -1034,6 +1035,24 @@ class PositionExecutor(ExecutorBase):
         self._applied_tiny_merge_order_ids[receipt.merge_id] = self._take_profit_limit_order.order_id
         self._pending_l1_merge = None
         self._pending_l1_merge_order_id = None
+
+    def _resume_recovered_l1_merge(self) -> bool:
+        """Submit a deferred replacement only through the post-READY recovery gate."""
+        if not self._recovery_resume_pending_l1_merge:
+            return False
+        receipt = self._pending_l1_merge
+        if receipt is None:
+            raise RuntimeError("Recovered Tiny merge intent has no pending receipt")
+        if receipt.merge_id in self._applied_tiny_merge_ids:
+            self._recovery_resume_pending_l1_merge = False
+            return False
+        if self._take_profit_limit_order is not None:
+            raise RuntimeError("Recovered Tiny merge conflicts with an existing parent TP")
+        self._place_pending_l1_merge()
+        if self._tiny_merge_reconciliation_required or self._pending_l1_merge is not None:
+            raise RuntimeError("Unable to resume recovered parent TP replacement")
+        self._recovery_resume_pending_l1_merge = False
+        return True
 
     def _allocate_merged_exit_fill(self, order_id: str, fill_id: str, amount: Decimal,
                                    quote: Decimal, fees: Decimal):

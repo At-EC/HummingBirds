@@ -1009,7 +1009,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                     executor_config=executor_config,
                 ))
             self._recovery_actions = actions
-            self.recovery_state = "RESTORING"
+            self.recovery_state = "RESTORING" if actions else "READY"
         except Exception as error:
             self.mark_recovery_blocked(str(error))
 

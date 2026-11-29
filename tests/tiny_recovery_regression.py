@@ -523,7 +523,9 @@ def test_tiny_runtime_cycle_field_must_match_config():
         validate_recovery_payload(payload)
 
 
-def test_canceled_pending_parent_merge_resumes_one_replacement_before_start():
+def test_canceled_pending_parent_merge_resumes_only_after_post_ready_gate():
+    from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+
     target = make_l1_with_tp()
     assert merge(target)
     record = target.snapshot_recovery_state()
@@ -534,8 +536,29 @@ def test_canceled_pending_parent_merge_resumes_one_replacement_before_start():
     )
     restored = restored_executor(target)
     restored._strategy.sell.side_effect = ["merged-tp", "unexpected-duplicate"]
+    other = make_executor(id="executor-2")
+    other_record = other.snapshot_recovery_state()
 
     ExecutorRuntimeRestorer.restore(restored, record, snapshots)
+    ExecutorRuntimeRestorer.restore(other, other_record, snapshots_for(other_record))
+
+    restored._strategy.sell.assert_not_called()
+    restored._strategy.cancel.assert_not_called()
+    assert restored._pending_l1_merge is not None
+    assert restored._recovery_resume_pending_l1_merge
+
+    orchestrator = object.__new__(ExecutorOrchestrator)
+    orchestrator.active_executors = {"bot-a": [restored, other]}
+    orchestrator.logger = MagicMock(return_value=MagicMock())
+    controller = SimpleNamespace(
+        recovery_state="RESTORING",
+        mark_recovery_blocked=MagicMock(),
+    )
+    orchestrator._resume_recovered_merges("bot-a", controller)
+    restored._strategy.sell.assert_not_called()
+
+    controller.recovery_state = "READY"
+    orchestrator._resume_recovered_merges("bot-a", controller)
 
     assert restored.close_type != CloseType.POSITION_HOLD
     assert restored.status == RunnableStatus.RUNNING
@@ -545,6 +568,10 @@ def test_canceled_pending_parent_merge_resumes_one_replacement_before_start():
     assert restored._take_profit_limit_order.order_id == "merged-tp"
     assert restored.amount_to_close == Decimal("1.08")
     restored._strategy.sell.assert_called_once()
+
+    orchestrator._resume_recovered_merges("bot-a", controller)
+    restored._strategy.sell.assert_called_once()
+    controller.mark_recovery_blocked.assert_not_called()
 
 
 def test_merge_prepare_checkpoint_before_parent_dispatch_is_valid():
@@ -573,3 +600,117 @@ def test_merge_prepare_checkpoint_before_parent_dispatch_is_valid():
     })
 
     validate_recovery_payload(payload)
+
+
+def pending_parent_payload():
+    target = make_l1_with_tp()
+    assert merge(target)
+    record = namespace_order_ids(target.snapshot_recovery_state(), "parent")
+    payload = valid_payload()
+    payload.update({"trading_pair": "ETH-USDT", "executors": [record]})
+    return payload, target, record
+
+
+def test_later_executor_id_mismatch_blocks_with_zero_restore_order_actions():
+    import tempfile
+
+    payload, target, first_record = pending_parent_payload()
+    second = make_executor(id="executor-2")
+    second_record = second.snapshot_recovery_state()
+    payload["executors"].append(second_record)
+    restored_first = restored_executor(target)
+    restored_first._strategy.sell.side_effect = ["must-not-place"]
+    restored_second = make_executor(id="executor-2")
+    exchange_snapshots = snapshots_for(first_record)
+    tp_id = first_record["take_profit_order"]["client_order_id"]
+    tp = exchange_snapshots[tp_id]
+    exchange_snapshots[tp_id] = RecoveredOrderSnapshot(
+        **{**tp.__dict__, "status": "CANCELED"}
+    )
+
+    def restore_with_later_id_mismatch(executor, record, snapshots):
+        if record["executor_id"] == "executor-2":
+            executor.config.id = "wrong-id"
+        return ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+    with tempfile.TemporaryDirectory() as directory:
+        store = ExecutorRecoveryStore("bot-a", Path(directory))
+        store.save(payload)
+        adapter = MagicMock()
+        adapter.fetch_order_snapshot = AsyncMock(
+            side_effect=lambda order_id: exchange_snapshots[order_id]
+        )
+        adapter.fetch_open_order_ids = AsyncMock(return_value=set())
+        coordinator = RecoveryCoordinator(
+            store,
+            lambda: adapter,
+            SimpleNamespace(restore=restore_with_later_id_mismatch),
+        )
+
+        asyncio.run(coordinator.reconcile([restored_first, restored_second]))
+
+    assert coordinator.state == "BLOCKED"
+    restored_first._strategy.sell.assert_not_called()
+    restored_first._strategy.buy.assert_not_called()
+    restored_first._strategy.cancel.assert_not_called()
+    restored_second._strategy.sell.assert_not_called()
+    restored_second._strategy.buy.assert_not_called()
+    restored_second._strategy.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing_tp", "mismatched_tp", "cross_owner_tp"])
+def test_pending_merge_tp_ownership_defects_block_validation(failure):
+    payload, _, first_record = pending_parent_payload()
+    if failure == "missing_tp":
+        first_record["take_profit_order"] = None
+    elif failure == "mismatched_tp":
+        first_record["pending_l1_merge_order_id"] = "not-the-owned-tp"
+    else:
+        other = make_l1_with_tp()
+        other_record = namespace_order_ids(other.snapshot_recovery_state(), "other")
+        other_record["executor_id"] = "other-l1"
+        other_record["executor_config"]["id"] = "other-l1"
+        payload["executors"].append(other_record)
+        first_record["pending_l1_merge_order_id"] = other_record[
+            "take_profit_order"
+        ]["client_order_id"]
+
+    with pytest.raises(ValueError, match="pending merge.*TP|pending merge order"):
+        validate_recovery_payload(payload)
+
+
+def test_tiny_only_empty_executor_payload_becomes_ready_with_restored_state():
+    controller = make_tiny_controller()
+    controller._loss_exit_recovery_store = MagicMock()
+    controller._loss_exit_recovery_store.unfinished_records.return_value = []
+    controller._loss_exit_recovery_required = False
+    controller._recovery_pending = {}
+    controller._recovery_actions = []
+    controller.recovery_state = "PENDING"
+    tiny_state = {
+        "state": "MERGED",
+        "cycle_id": "tiny-1",
+        "generation": 4,
+        "not_before_generation": 3,
+        "cooldown_until": 160,
+        "applied_merge_ids": ["merge-1"],
+        "merge_id": "merge-1",
+        "merge_source_executor_id": "tiny-source",
+        "last_error": None,
+        "merge_dispatch": {"action": None, "finalize": None, "restore": None},
+    }
+    controller._recovery_coordinator = MagicMock()
+    controller._recovery_coordinator.load_snapshots = AsyncMock(return_value={
+        "payload": {"executors": [], "tiny_state": tiny_state},
+        "snapshots": {},
+    })
+
+    asyncio.run(controller._prepare_recovery_actions())
+
+    assert controller.recovery_state == "READY"
+    assert controller._recovery_actions == []
+    assert controller._recovery_pending == {}
+    assert controller._tiny_coordinator.state == TinyState.MERGED
+    assert controller._tiny_coordinator.cycle_id == "tiny-1"
+    assert controller._tiny_coordinator.generation == 4
+    assert controller._tiny_coordinator.applied_merge_ids == {"merge-1"}
