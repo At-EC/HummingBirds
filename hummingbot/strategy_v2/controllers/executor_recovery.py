@@ -147,6 +147,9 @@ def _validate_tiny_runtime(runtime: dict, config: dict) -> None:
             raise ValueError(f"tiny_runtime {field} must be boolean")
     filled_amount = _decimal(runtime.get("filled_amount", 0), "Tiny filled amount")
     filled_quote = _decimal(runtime.get("filled_quote", 0), "Tiny filled quote")
+    entry_fees_base = _decimal(runtime.get("entry_fees_base", 0), "Tiny entry base fees")
+    if entry_fees_base > filled_amount:
+        raise ValueError("Tiny entry base fees exceed filled amount")
     remaining = _decimal(runtime.get("merge_remaining_amount", 0), "Tiny merge remaining amount")
     cost = _decimal(runtime.get("merge_cost_basis", 0), "Tiny merge cost basis")
     if remaining > filled_amount or cost > filled_quote or (filled_amount == 0 and filled_quote != 0):

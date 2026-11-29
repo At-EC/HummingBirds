@@ -724,13 +724,14 @@ def test_finalize_waits_for_open_l1_receipt_then_notes_exactly_once():
     assert vars(controller._tiny_coordinator) == snapshot
 
 
-def test_tiny_tp_completed_during_cancel_finishes_cycle_without_finalize():
+def test_final_review_tiny_tp_completed_during_cancel_uses_tp_close_not_merge():
     controller, tiny, _ = make_merge_ready_controller()
     tiny.custom_info.update(tiny_merge_ready=False, tiny_merge_completed=True)
 
     assert controller.tiny_merge_actions() == []
-    assert controller._tiny_coordinator.state == TinyState.MERGED
-    assert controller._tiny_coordinator.applied_merge_ids == {"merge-1"}
+    assert controller._tiny_coordinator.state == TinyState.TP_WAIT_REFRESH
+    assert controller._tiny_coordinator.applied_merge_ids == set()
+    assert controller._tiny_coordinator.cooldown_until == 160.0
 
 
 def test_restored_tiny_checkpoint_resumes_original_tp_lifecycle():

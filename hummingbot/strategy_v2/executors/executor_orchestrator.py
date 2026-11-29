@@ -596,18 +596,22 @@ class ExecutorOrchestrator:
                 or source._tiny_merge_id != action.merge_id
                 or action.remaining_amount != source._tiny_merge_remaining_amount
                 or action.cost_quote != source._tiny_merge_cost_basis):
+            reason = "source ready receipt or parent ownership validation failed"
+            target.reject_tiny_merge(action.merge_id, reason)
             self.logger().error(
                 f"Tiny merge rejected: source {action.source_executor_id} has no exact ready receipt for "
                 f"cycle {action.cycle_id}, merge {action.merge_id}, and parent {target.config.id}."
             )
             return
-        target.merge_tiny_position(
+        applied = target.merge_tiny_position(
             merge_id=action.merge_id,
             cycle_id=action.cycle_id,
             source_executor_id=action.source_executor_id,
             remaining_amount=source._tiny_merge_remaining_amount,
             cost_quote=source._tiny_merge_cost_basis,
         )
+        if not applied:
+            target.reject_tiny_merge(action.merge_id, "parent executor rejected the merge")
 
     def finalize_tiny_merge(self, action: FinalizeTinyMergeAction):
         source = self._get_position_executor(action.controller_id, action.executor_id)
@@ -623,8 +627,12 @@ class ExecutorOrchestrator:
         tiny = source.config.tiny
         if tiny is None or tiny.cycle_id != action.cycle_id or source._tiny_merge_finalized:
             return
-        target = self._get_position_executor(action.controller_id, tiny.parent_l1_executor_id)
-        if source._tiny_merge_id in target._applied_tiny_merge_ids:
+        target = next(
+            (item for item in self.active_executors.get(action.controller_id, [])
+             if item.config.id == tiny.parent_l1_executor_id),
+            None,
+        )
+        if target is not None and source._tiny_merge_id in target._applied_tiny_merge_ids:
             self.logger().error(
                 f"Tiny restore rejected: parent {target.config.id} already applied merge "
                 f"{source._tiny_merge_id}."

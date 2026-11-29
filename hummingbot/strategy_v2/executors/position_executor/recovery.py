@@ -69,6 +69,7 @@ class ExecutorRuntimeRestorer:
             "entry_terminal": executor._tiny_entry_terminal,
             "filled_amount": str(executor._tiny_filled_amount),
             "filled_quote": str(executor._tiny_filled_quote),
+            "entry_fees_base": str(executor._tiny_entry_fees_base),
             "fill_ids": sorted(executor._tiny_fill_ids),
             "merge_pending": executor._tiny_merge_pending,
             "merge_id": executor._tiny_merge_id,
@@ -209,6 +210,7 @@ class ExecutorRuntimeRestorer:
             executor._tiny_entry_terminal = bool(runtime.get("entry_terminal", False))
             executor._tiny_filled_amount = Decimal(str(runtime.get("filled_amount", "0")))
             executor._tiny_filled_quote = Decimal(str(runtime.get("filled_quote", "0")))
+            executor._tiny_entry_fees_base = Decimal(str(runtime.get("entry_fees_base", "0")))
             executor._tiny_fill_ids = set(runtime.get("fill_ids", []))
             executor._tiny_merge_pending = bool(runtime.get("merge_pending", False))
             executor._tiny_merge_id = runtime.get("merge_id")

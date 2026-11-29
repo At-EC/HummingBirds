@@ -465,7 +465,7 @@ def test_controller_save_failure_marks_blocked_and_keeps_old_tiny_snapshot():
     assert saved["tiny_state"]["state"] == "WAIT_L1"
 
 
-def test_condor_tiny_telemetry_is_compact_and_complete():
+def test_final_review_condor_tiny_telemetry_is_compact_and_complete():
     from hummingbot.core.data_type.common import TradeType
     from tiny_executor_regression import l1_band
 
@@ -494,7 +494,8 @@ def test_condor_tiny_telemetry_is_compact_and_complete():
     assert info["tiny_cycle_id"] == config.tiny.cycle_id
     assert info["tiny_l1_generation"] == 2
     assert info["tiny_open_entry_order_ids"] == []
-    assert info["tiny_take_profit_order_ids"] == ["tiny-tp-order"]
+    assert info["tiny_open_tp_order_ids"] == ["tiny-tp-order"]
+    assert "tiny_take_profit_order_ids" not in info
     assert info["tiny_remaining_amount"] == Decimal("0.2")
     assert info["tiny_cooldown_remaining"] == 60
     assert info["tiny_merge_pending"] is False

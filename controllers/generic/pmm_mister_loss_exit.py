@@ -217,6 +217,11 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         except (InvalidOperation, TypeError, ValueError):
             return Decimal("0")
 
+    def _note_tiny_exception(self, context: str, error: Exception):
+        coordinator = self._ensure_tiny_state()
+        # Exception text can contain connector credentials; telemetry keeps only type/context.
+        coordinator.last_error = f"{context}: {type(error).__name__}"[:200]
+
     def build_tiny_executor_config(
             self, side: TradeType, band: TinyBand, reference_price: Decimal
     ) -> Optional[PositionExecutorConfig]:
@@ -244,6 +249,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             if amount * price < self.config.min_order_amount_quote:
                 return None
         except Exception as error:
+            self._note_tiny_exception(f"Tiny {side.name} config", error)
             self.logger().warning(f"Skipping Tiny {side.name} config: {error}")
             return None
 
@@ -459,6 +465,23 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             return None
         return next((executor for executor in self.executors_info if executor.id == executor_id), None)
 
+    def _tiny_dual_exit_pending(self, cycle_id: str, source_id: str) -> bool:
+        entries = [
+            executor for executor in self.executors_info
+            if _pmm_mister.tiny_executor_info(executor)
+            and getattr(getattr(executor, "config", None), "tiny", None) is not None
+            and executor.config.tiny.cycle_id == cycle_id
+            and self._tiny_decimal(executor.custom_info, "tiny_filled_amount") > 0
+        ]
+        if len({executor.config.tiny.side for executor in entries}) != 2:
+            return False
+        return any(
+            executor.id != source_id
+            and (executor.is_active
+                 or self._tiny_decimal(executor.custom_info, "remaining_position_amount") > 0)
+            for executor in entries
+        )
+
     def _tiny_parent_l1_executor(self, tiny_executor):
         tiny = getattr(getattr(tiny_executor, "config", None), "tiny", None)
         info = tiny_executor.custom_info
@@ -504,13 +527,25 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             coordinator.state = TinyState.RECONCILE
             return []
         if info.get("tiny_merge_finalized", False) or info.get("tiny_merge_completed", False):
-            coordinator.note_merged(
-                cycle_id, merge_id, self.market_data_provider.time(), self.config.tiny_cooldown_time
-            )
+            now = self.market_data_provider.time()
+            dual_pending = self._tiny_dual_exit_pending(cycle_id, source_id)
+            if info.get("tiny_merge_completed", False):
+                if dual_pending:
+                    coordinator.state = TinyState.DUAL_EXIT
+                else:
+                    coordinator.note_tp_closed(cycle_id, now, self.config.tiny_cooldown_time)
+            elif dual_pending:
+                coordinator.applied_merge_ids.add(merge_id)
+                coordinator.state = TinyState.DUAL_EXIT
+            else:
+                coordinator.note_merged(cycle_id, merge_id, now, self.config.tiny_cooldown_time)
             return []
         if info.get("tiny_merge_restored", False):
             self._tiny_restored_cycle_id = cycle_id
-            coordinator.state = TinyState.TP_ACTIVE
+            coordinator.state = (
+                TinyState.DUAL_EXIT if self._tiny_dual_exit_pending(cycle_id, source_id)
+                else TinyState.TP_ACTIVE
+            )
             return []
         if not info.get("tiny_merge_ready"):
             return []
@@ -537,6 +572,8 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         if (parent_info.get("tiny_merge_reconciliation_required", False)
                 or parent_info.get("tiny_merge_rejected", False)
                 or parent_info.get("tiny_merge_rejected_merge_id") is not None):
+            reason = parent_info.get("tiny_merge_rejected_reason") or "Tiny parent merge rejected"
+            coordinator.last_error = str(reason)[:200]
             coordinator.state = TinyState.RECONCILE
             return []
         pending = parent_info.get("pending_l1_merge")
@@ -659,7 +696,8 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             self._prune_retired_tiny_parents(coordinator.cycle_id)
 
         tp_views = [view for view in (self._tiny_tp_view(e) for e in all_tiny) if view is not None]
-        if coordinator.state == TinyState.DUAL_EXIT:
+        dual_exit = coordinator.state == TinyState.DUAL_EXIT
+        if dual_exit and not tp_views:
             return actions
         if any(view.cycle_id == self._tiny_restored_cycle_id for view in tp_views):
             coordinator.state = TinyState.TP_ACTIVE
@@ -673,9 +711,17 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             return actions
 
         budget_allowed = not OrderBudgetGuard.is_paused(self.config.id, now)
-        decision = coordinator.decide_l1(
-            band, now, tp_views[0] if tp_views else None, budget_allowed
-        )
+        selected_tp = tp_views[0] if tp_views else None
+        if dual_exit:
+            selected_tp = next(
+                (view for view in tp_views
+                 if view.parent_l1_filled and not band.buy_price <= view.price <= band.sell_price),
+                selected_tp,
+            )
+        decision = coordinator.decide_l1(band, now, selected_tp, budget_allowed)
+        if dual_exit and not decision.prepare_merge:
+            coordinator.state = TinyState.DUAL_EXIT
+            return actions
         if decision.prepare_merge:
             view = next(
                 (item for item in tp_views if item.cycle_id == decision.merge_cycle_id), None
@@ -734,6 +780,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             ))
         except Exception as error:
             # Tiny is subordinate to L1: a Tiny failure must not suppress L1 actions.
+            self._note_tiny_exception("Tiny action proposal", error)
             self.logger().error(f"Tiny action proposal failed: {error}")
         return actions
 
@@ -1146,9 +1193,10 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         seen_executor_ids = set()
         for executor in self.executors_info:
             info = executor.custom_info
+            is_tiny = _pmm_mister.tiny_executor_info(executor)
             if (not executor.is_active or not executor.is_trading
                     or info.get("level_id") == "global_close"
-                    or info.get("loss_exit_state") not in enabled_states
+                    or (not is_tiny and info.get("loss_exit_state") not in enabled_states)
                     or executor.id in seen_executor_ids
                     or "remaining_position_amount" not in info):
                 continue
@@ -1290,7 +1338,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             "tiny_cycle_id": coordinator.cycle_id,
             "tiny_l1_generation": coordinator.generation,
             "tiny_open_entry_order_ids": tiny_entry_ids,
-            "tiny_take_profit_order_ids": tiny_tp_ids,
+            "tiny_open_tp_order_ids": tiny_tp_ids,
             "tiny_remaining_amount": sum(
                 (self._tiny_decimal(executor.custom_info, "remaining_position_amount")
                  for executor in tiny_executors),

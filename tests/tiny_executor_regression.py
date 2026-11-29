@@ -309,7 +309,9 @@ def create_tp_order(executor, order_id, amount, price):
     ))
 
 
-def test_second_late_entry_fill_renews_open_tiny_tp_once_at_final_average_cost():
+def test_final_review_late_fill_tp_renewal_waits_for_terminal_cancel_and_latest_fills():
+    from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
+    OrderBudgetGuard.reset()
     executor = attach_tiny(make_executor())
     executor._status = RunnableStatus.RUNNING
     executor._strategy.sell.side_effect = ["tp-order", "tp-order-2"]
@@ -326,22 +328,43 @@ def test_second_late_entry_fill_renews_open_tiny_tp_once_at_final_average_cost()
     fill_entry(executor, "0.3", "100", "second-late-fill")
     executor.control_barriers()
 
-    final_average_cost = Decimal("46") / Decimal("0.5")
-    final_tp_price = final_average_cost * Decimal("1.001")
     executor._strategy.cancel.assert_any_call(
         connector_name="binance_paper_trade",
         trading_pair="ETH-USDT",
         order_id="tp-order",
     )
+    assert executor._strategy.sell.call_count == 1
+    assert executor._take_profit_limit_order.order_id == "tp-order"
+
+    executor.process_order_filled_event(None, None, OrderFilledEvent(
+        timestamp=103.0, order_id="tp-order", trading_pair="ETH-USDT",
+        trade_type=TradeType.SELL, order_type=OrderType.LIMIT,
+        price=Decimal("80.080"), amount=Decimal("0.1"),
+        trade_fee=AddedToCostTradeFee(), exchange_trade_id="tp-cancel-race-fill",
+        exchange_order_id="exchange-tp-order", position=PositionAction.CLOSE.value,
+    ))
+    fill_entry(executor, "0.1", "120", "third-late-fill")
+    executor.control_barriers()
+    executor.control_barriers()
+    assert executor._strategy.cancel.call_count == 2  # entry cancellation plus one TP cancellation
+    assert executor._strategy.sell.call_count == 1
+
+    executor.process_order_canceled_event(None, None, OrderCancelledEvent(
+        timestamp=104.0, order_id="tp-order"
+    ))
+
+    final_average_cost = Decimal("58") / Decimal("0.6")
+    final_tp_price = final_average_cost * Decimal("1.001")
     assert executor._strategy.sell.call_count == 2
     assert executor._take_profit_limit_order.order_id == "tp-order-2"
+    replacement = executor._strategy.sell.call_args_list[-1].args
+    assert replacement[2] == Decimal("0.5")
+    assert replacement[4] == final_tp_price
 
     create_tp_order(executor, "tp-order-2", Decimal("0.5"), final_tp_price)
     assert executor._take_profit_limit_order.is_open
-    assert executor._take_profit_limit_order.order.amount == Decimal("0.5")
-    assert executor._take_profit_limit_order.order.price == final_tp_price
-    assert executor.open_filled_amount == Decimal("0.5")
-    assert executor._tiny_filled_quote == Decimal("46")
+    assert executor.open_filled_amount == Decimal("0.6")
+    assert executor._tiny_filled_quote == Decimal("58")
     assert executor.entry_price == final_average_cost
 
     cancel_count = executor._strategy.cancel.call_count
