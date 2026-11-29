@@ -29,7 +29,11 @@ from hummingbot.strategy_v2.models.executor_actions import (
     CancelTakeProfitAction,
     CreateExecutorAction,
     ExecutorAction,
+    FinalizeTinyMergeAction,
     FinishTinyEntryAction,
+    MergeTinyPositionAction,
+    PrepareTinyMergeAction,
+    RestoreTinyExitAction,
     StopExecutorAction,
 )
 
@@ -152,6 +156,10 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         self._tiny_l1_generation = 0
         self._tiny_l1_pairs = {}
         self._tiny_parent_fills = set()
+        self._tiny_merge_action_sent = None
+        self._tiny_merge_finalize_sent = None
+        self._tiny_merge_restore_sent = None
+        self._tiny_restored_cycle_id = None
 
     def _ensure_tiny_state(self):
         """Keep lightweight test/recovery construction compatible with normal init."""
@@ -165,6 +173,14 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             self._tiny_l1_pairs = {}
         if not hasattr(self, "_tiny_parent_fills"):
             self._tiny_parent_fills = set()
+        if not hasattr(self, "_tiny_merge_action_sent"):
+            self._tiny_merge_action_sent = None
+        if not hasattr(self, "_tiny_merge_finalize_sent"):
+            self._tiny_merge_finalize_sent = None
+        if not hasattr(self, "_tiny_merge_restore_sent"):
+            self._tiny_merge_restore_sent = None
+        if not hasattr(self, "_tiny_restored_cycle_id"):
+            self._tiny_restored_cycle_id = None
         return self._tiny_coordinator
 
     @staticmethod
@@ -412,6 +428,126 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 return False
         return True
 
+    def _tiny_executor_by_id(self, executor_id: Optional[str]):
+        if executor_id is None:
+            return None
+        return next((executor for executor in self.executors_info if executor.id == executor_id), None)
+
+    def _tiny_parent_l1_executor(self, tiny_executor):
+        tiny = getattr(getattr(tiny_executor, "config", None), "tiny", None)
+        parent_id = (tiny.parent_l1_executor_id if tiny is not None
+                     else tiny_executor.custom_info.get("tiny_parent_l1_executor_id"))
+        parent = self._tiny_executor_by_id(parent_id)
+        if parent is None or not _pmm_mister.standard_executor_info(parent):
+            return None
+        if tiny is not None and getattr(parent.config, "side", None) != tiny.side:
+            return None
+        return parent
+
+    def tiny_merge_actions(self) -> List[ExecutorAction]:
+        coordinator = self._ensure_tiny_state()
+        if coordinator.state != TinyState.MERGE_CANCELLING:
+            return []
+        cycle_id = coordinator.cycle_id
+        merge_id = getattr(coordinator, "merge_id", None)
+        source_id = getattr(coordinator, "merge_source_executor_id", None)
+        if not cycle_id or not merge_id or not source_id:
+            coordinator.state = TinyState.RECONCILE
+            return []
+        tiny = self._tiny_executor_by_id(source_id)
+        if tiny is None:
+            coordinator.state = TinyState.RECONCILE
+            return []
+        info = tiny.custom_info
+        if (info.get("tiny_merge_reconciliation_required", False)
+                or info.get("tiny_merge_id", merge_id) != merge_id
+                or info.get("tiny_cycle_id", cycle_id) != cycle_id):
+            coordinator.state = TinyState.RECONCILE
+            return []
+        if info.get("tiny_merge_finalized", False) or info.get("tiny_merge_completed", False):
+            coordinator.note_merged(
+                cycle_id, merge_id, self.market_data_provider.time(), self.config.tiny_cooldown_time
+            )
+            return []
+        if info.get("tiny_merge_restored", False):
+            self._tiny_restored_cycle_id = cycle_id
+            coordinator.state = TinyState.TP_ACTIVE
+            return []
+        if not info.get("tiny_merge_ready"):
+            return []
+        if info.get("tiny_merge_pending", True) is not True:
+            coordinator.state = TinyState.RECONCILE
+            return []
+        try:
+            remaining_amount = Decimal(str(info["tiny_merge_remaining_amount"]))
+            cost_quote = Decimal(str(info["tiny_merge_cost_quote"]))
+        except (InvalidOperation, KeyError, TypeError, ValueError):
+            coordinator.state = TinyState.RECONCILE
+            return []
+        if (not remaining_amount.is_finite() or remaining_amount <= 0
+                or not cost_quote.is_finite() or cost_quote < 0):
+            coordinator.state = TinyState.RECONCILE
+            return []
+
+        parent = self._tiny_parent_l1_executor(tiny)
+        parent_info = parent.custom_info if parent is not None else {}
+        if parent_info.get("tiny_merge_reconciliation_required", False):
+            coordinator.state = TinyState.RECONCILE
+            return []
+        parent_closed = (
+            parent is None
+            or bool(parent_info.get("close_type"))
+            or getattr(parent, "is_done", False)
+            or not getattr(parent, "is_active", True)
+            or (
+                parent_info.get("take_profit_order_open") is False
+                and self._tiny_decimal(parent_info, "close_filled_amount") > 0
+                and self._tiny_decimal(parent_info, "remaining_position_amount") <= 0
+            )
+        )
+        merge_applied = merge_id in (parent_info.get("applied_tiny_merge_ids") or [])
+        if merge_applied:
+            if parent_closed:
+                coordinator.state = TinyState.RECONCILE
+                return []
+            if not parent_info.get("take_profit_order_open", False):
+                return []
+            if self._tiny_merge_finalize_sent == merge_id:
+                return []
+            self._tiny_merge_finalize_sent = merge_id
+            return [FinalizeTinyMergeAction(
+                controller_id=self.config.id,
+                executor_id=tiny.id,
+                cycle_id=cycle_id,
+                merge_id=merge_id,
+            )]
+
+        if parent_closed:
+            if self._tiny_merge_action_sent == merge_id:
+                coordinator.state = TinyState.RECONCILE
+                return []
+            if self._tiny_merge_restore_sent == merge_id:
+                return []
+            self._tiny_merge_restore_sent = merge_id
+            return [RestoreTinyExitAction(
+                controller_id=self.config.id,
+                executor_id=tiny.id,
+                cycle_id=cycle_id,
+            )]
+        pending = parent_info.get("pending_l1_merge") or {}
+        if pending.get("merge_id") == merge_id:
+            return []
+        self._tiny_merge_action_sent = merge_id
+        return [MergeTinyPositionAction(
+            controller_id=self.config.id,
+            executor_id=parent.id,
+            source_executor_id=tiny.id,
+            cycle_id=cycle_id,
+            merge_id=merge_id,
+            remaining_amount=remaining_amount,
+            cost_quote=cost_quote,
+        )]
+
     def tiny_actions_for_l1(
             self, band: Optional[TinyBand], reference_price: Decimal, now: float,
             allow_create: bool = True,
@@ -426,6 +562,9 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             actions = self._tiny_follow_refresh_actions(previous_band, band)
             self._tiny_band = band
             coordinator.generation = band.generation
+        if coordinator.state in {TinyState.MERGE_CANCELLING, TinyState.RECONCILE}:
+            actions.extend(self.tiny_merge_actions())
+            return actions
 
         all_tiny = [e for e in self.executors_info if _pmm_mister.tiny_executor_info(e)]
         entries = [
@@ -469,6 +608,9 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         tp_views = [view for view in (self._tiny_tp_view(e) for e in all_tiny) if view is not None]
         if coordinator.state == TinyState.DUAL_EXIT:
             return actions
+        if any(view.cycle_id == self._tiny_restored_cycle_id for view in tp_views):
+            coordinator.state = TinyState.TP_ACTIVE
+            return actions
         if any(e.is_active and self._tiny_decimal(e.custom_info, "remaining_position_amount") > 0
                for e in all_tiny) and not tp_views:
             return actions
@@ -481,7 +623,27 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         decision = coordinator.decide_l1(
             band, now, tp_views[0] if tp_views else None, budget_allowed
         )
-        if not decision.create_entries or decision.prepare_merge:
+        if decision.prepare_merge:
+            view = next(
+                (item for item in tp_views if item.cycle_id == decision.merge_cycle_id), None
+            )
+            if view is None:
+                coordinator.state = TinyState.RECONCILE
+                return actions
+            coordinator.cycle_id = view.cycle_id
+            coordinator.merge_source_executor_id = view.source_executor_id
+            coordinator.merge_id = uuid4().hex
+            self._tiny_merge_action_sent = None
+            self._tiny_merge_finalize_sent = None
+            self._tiny_merge_restore_sent = None
+            actions.append(PrepareTinyMergeAction(
+                controller_id=self.config.id,
+                executor_id=view.source_executor_id,
+                cycle_id=view.cycle_id,
+                merge_id=coordinator.merge_id,
+            ))
+            return actions
+        if not decision.create_entries:
             return actions
 
         buy = self.build_tiny_executor_config(TradeType.BUY, band, reference_price)

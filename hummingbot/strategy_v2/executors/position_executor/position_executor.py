@@ -1054,6 +1054,8 @@ class PositionExecutor(ExecutorBase):
     def _record_merged_exit_fill_event(self, event: OrderFilledEvent):
         tracked = self._take_profit_limit_order
         if tracked is None or tracked.order_id != event.order_id:
+            tracked = self._close_order
+        if tracked is None or tracked.order_id != event.order_id:
             return
         fill_id = event.exchange_trade_id or f"{event.order_id}:{event.timestamp}:{event.amount}:{event.price}"
         quote_asset = self.config.trading_pair.split("-")[1]
@@ -1450,6 +1452,30 @@ class PositionExecutor(ExecutorBase):
             })
             seen.add(synthetic_id)
             orders_by_id[synthetic_id] = held[-1]
+        # Merged L1 exit orders already contain both L1 and Tiny exit fills. Add only
+        # each transferred Tiny entry so POSITION_HOLD rebuilds the same total exposure.
+        for lot in self.merged_exit_lots.values():
+            if lot.cycle_id is None:
+                continue
+            transferred_amount = lot.remaining_amount + lot.exited_amount
+            synthetic_id = f"tiny-merge-entry:{lot.cycle_id}:{lot.lot_id}"
+            if transferred_amount <= 0 or synthetic_id in seen:
+                continue
+            held.append({
+                "client_order_id": synthetic_id,
+                "exchange_order_id": None,
+                "trading_pair": self.config.trading_pair,
+                "order_type": OrderType.LIMIT.name,
+                "trade_type": lot.side.name,
+                "price": str(lot.entry_quote / transferred_amount),
+                "amount": str(transferred_amount),
+                "executed_amount_base": str(transferred_amount),
+                "executed_amount_quote": str(lot.entry_quote),
+                "order_fills": {},
+                "cumulative_fee_paid_quote": Decimal("0"),
+                "position": PositionAction.OPEN.value,
+            })
+            seen.add(synthetic_id)
         return held
 
     def _is_paper_trade(self) -> bool:
@@ -1719,6 +1745,7 @@ class PositionExecutor(ExecutorBase):
             "merged_tiny_cycle_ids": [lot.cycle_id for lot in self.merged_exit_lots.values()
                                       if lot.cycle_id is not None],
             "merged_exit_lots": {lot_id: lot.model_dump() for lot_id, lot in self.merged_exit_lots.items()},
+            "applied_tiny_merge_ids": sorted(self._applied_tiny_merge_ids),
             "pending_l1_merge": self._pending_l1_merge.model_dump() if self._pending_l1_merge else None,
             "tiny_merge_reconciliation_required": self._tiny_merge_reconciliation_required,
         }

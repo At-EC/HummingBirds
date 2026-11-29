@@ -590,3 +590,413 @@ def test_restore_then_second_prepare_publishes_new_actual_ready_receipt():
     assert info["tiny_merge_remaining_amount"] == Decimal("0.4")
     assert info["tiny_merge_cost_basis"] == Decimal("40")
     assert info["tiny_merge_fill_checkpoint"] == ["first-attempt-partial"]
+
+
+# Task 6: controller-owned merge sequencing and fallback.
+from controllers.generic.pmm_mister_tiny import TinyCoordinator, TinyState
+from hummingbot.strategy_v2.models.executor_actions import (
+    FinalizeTinyMergeAction,
+    MergeTinyPositionAction,
+    RestoreTinyExitAction,
+)
+from tiny_executor_regression import make_tiny_controller
+
+
+def make_merge_ready_controller(parent_closed=False, parent_missing=False):
+    controller = make_tiny_controller()
+    coordinator = TinyCoordinator()
+    coordinator.state = TinyState.MERGE_CANCELLING
+    coordinator.cycle_id = "tiny-1"
+    coordinator.merge_id = "merge-1"
+    coordinator.merge_source_executor_id = "tiny-source"
+    controller._tiny_coordinator = coordinator
+    tiny = SimpleNamespace(id="tiny-source", custom_info={
+        "tiny_merge_ready": True,
+        "tiny_merge_remaining_amount": "0.08",
+        "tiny_merge_cost_quote": "7.92",
+    })
+    parent = None if parent_missing else SimpleNamespace(
+        id="l1-parent",
+        custom_info={"close_type": "TAKE_PROFIT" if parent_closed else None},
+    )
+    controller._tiny_executor_by_id = MagicMock(return_value=tiny)
+    controller._tiny_parent_l1_executor = MagicMock(return_value=parent)
+    return controller, tiny, parent
+
+
+def test_merge_waits_for_tiny_cancel_checkpoint():
+    controller = make_tiny_controller()
+    controller._tiny_coordinator = TinyCoordinator()
+    controller._tiny_coordinator.state = TinyState.MERGE_CANCELLING
+    controller._tiny_coordinator.merge_source_executor_id = "missing"
+    controller._tiny_executor_by_id = MagicMock(return_value=SimpleNamespace(
+        id="missing", custom_info={"tiny_merge_ready": False}
+    ))
+
+    assert controller.tiny_merge_actions() == []
+
+
+def test_ready_checkpoint_targets_correct_parent_l1():
+    controller, _, _ = make_merge_ready_controller()
+
+    actions = controller.tiny_merge_actions()
+
+    assert len(actions) == 1
+    action = actions[0]
+    assert isinstance(action, MergeTinyPositionAction)
+    assert action.executor_id == "l1-parent"
+    assert action.source_executor_id == "tiny-source"
+    assert action.remaining_amount == Decimal("0.08")
+    assert action.cost_quote == Decimal("7.92")
+
+
+def test_l1_filled_before_merge_restores_original_tiny_tp():
+    controller, _, _ = make_merge_ready_controller(parent_closed=True)
+
+    actions = controller.tiny_merge_actions()
+
+    assert len(actions) == 1
+    assert isinstance(actions[0], RestoreTinyExitAction)
+    assert actions[0].executor_id == "tiny-source"
+    assert actions[0].cycle_id == "tiny-1"
+
+
+def test_missing_l1_before_merge_restores_without_market_close():
+    controller, _, _ = make_merge_ready_controller(parent_missing=True)
+
+    actions = controller.tiny_merge_actions()
+
+    assert actions == [RestoreTinyExitAction(
+        controller_id="bot-a", executor_id="tiny-source", cycle_id="tiny-1"
+    )]
+
+
+def test_merge_decision_prepares_one_stable_source_checkpoint():
+    from hummingbot.strategy_v2.models.executor_actions import PrepareTinyMergeAction
+    from tiny_executor_regression import l1_band, standard_info, tiny_info
+
+    controller = make_tiny_controller()
+    band = l1_band(generation=2)
+    config = controller.build_tiny_executor_config(TradeType.BUY, band, Decimal("700"))
+    tiny = tiny_info(config, filled="0.2", entry_finished=True, tp_open=True, tp_price="710")
+    parent = standard_info("l1-buy", TradeType.BUY, trading=True)
+    controller.executors_info = [tiny, parent]
+
+    actions = controller.tiny_actions_for_l1(band, Decimal("700"), 100.0)
+
+    assert len(actions) == 1
+    assert isinstance(actions[0], PrepareTinyMergeAction)
+    assert actions[0].executor_id == tiny.id
+    assert actions[0].cycle_id == config.tiny.cycle_id
+    merge_id = actions[0].merge_id
+    assert merge_id
+    assert controller._tiny_coordinator.merge_source_executor_id == tiny.id
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 101.0) == []
+    assert controller._tiny_coordinator.merge_id == merge_id
+
+
+def test_finalize_waits_for_open_l1_receipt_then_notes_exactly_once():
+    controller, tiny, parent = make_merge_ready_controller()
+    parent.custom_info.update(applied_tiny_merge_ids=[], take_profit_order_open=False)
+
+    assert isinstance(controller.tiny_merge_actions()[0], MergeTinyPositionAction)
+
+    parent.custom_info["applied_tiny_merge_ids"] = ["merge-1"]
+    assert controller.tiny_merge_actions() == []
+
+    parent.custom_info["take_profit_order_open"] = True
+    finalize = controller.tiny_merge_actions()
+    assert finalize == [FinalizeTinyMergeAction(
+        controller_id="bot-a", executor_id="tiny-source", cycle_id="tiny-1", merge_id="merge-1"
+    )]
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+    assert controller._tiny_coordinator.cooldown_until == 0
+
+    tiny.custom_info.update(tiny_merge_ready=False, tiny_merge_finalized=True)
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.MERGED
+    assert controller._tiny_coordinator.applied_merge_ids == {"merge-1"}
+    assert controller._tiny_coordinator.cooldown_until == 160.0
+    snapshot = vars(controller._tiny_coordinator).copy()
+    snapshot["applied_merge_ids"] = controller._tiny_coordinator.applied_merge_ids.copy()
+    assert controller.tiny_merge_actions() == []
+    assert vars(controller._tiny_coordinator) == snapshot
+
+
+def test_tiny_tp_completed_during_cancel_finishes_cycle_without_finalize():
+    controller, tiny, _ = make_merge_ready_controller()
+    tiny.custom_info.update(tiny_merge_ready=False, tiny_merge_completed=True)
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.MERGED
+    assert controller._tiny_coordinator.applied_merge_ids == {"merge-1"}
+
+
+def test_restored_tiny_checkpoint_resumes_original_tp_lifecycle():
+    controller, tiny, _ = make_merge_ready_controller()
+    tiny.custom_info.update(tiny_merge_ready=False, tiny_merge_restored=True)
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+    assert controller._tiny_coordinator.cooldown_until == 0
+
+
+def test_restored_tiny_does_not_immediately_prepare_same_merge_again():
+    from tiny_executor_regression import l1_band, standard_info, tiny_info
+
+    controller = make_tiny_controller()
+    band = l1_band()
+    config = controller.build_tiny_executor_config(TradeType.BUY, band, Decimal("700"))
+    tiny = tiny_info(config, filled="0.2", entry_finished=True, tp_open=True, tp_price="710")
+    tiny.custom_info.update(tiny_merge_restored=True, tiny_merge_ready=False)
+    parent = standard_info("l1-buy", TradeType.BUY, trading=True)
+    controller.executors_info = [tiny, parent]
+    controller._tiny_coordinator.state = TinyState.MERGE_CANCELLING
+    controller._tiny_coordinator.cycle_id = config.tiny.cycle_id
+    controller._tiny_coordinator.merge_id = "merge-1"
+    controller._tiny_coordinator.merge_source_executor_id = tiny.id
+
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 100.0) == []
+    assert controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+    assert controller.tiny_actions_for_l1(band, Decimal("700"), 101.0) == []
+    assert controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+
+
+def test_done_parent_without_close_type_restores_before_merge():
+    controller, _, parent = make_merge_ready_controller()
+    parent.is_done = True
+    parent.is_active = False
+    parent.custom_info.update(
+        take_profit_order_open=False, remaining_position_amount=Decimal("0")
+    )
+
+    actions = controller.tiny_merge_actions()
+
+    assert len(actions) == 1
+    assert isinstance(actions[0], RestoreTinyExitAction)
+
+
+@pytest.mark.parametrize("failure", [
+    "missing_source", "source_unknown", "parent_unknown", "stale_merge", "stale_cycle",
+    "stale_pending", "invalid_amount",
+])
+def test_unknown_missing_or_stale_merge_checkpoint_enters_reconcile(failure):
+    controller, tiny, parent = make_merge_ready_controller()
+    if failure == "missing_source":
+        controller._tiny_executor_by_id = MagicMock(return_value=None)
+    elif failure == "source_unknown":
+        tiny.custom_info["tiny_merge_reconciliation_required"] = True
+    elif failure == "parent_unknown":
+        parent.custom_info["tiny_merge_reconciliation_required"] = True
+    elif failure == "stale_merge":
+        tiny.custom_info["tiny_merge_id"] = "other-merge"
+    elif failure == "stale_cycle":
+        tiny.custom_info["tiny_cycle_id"] = "other-cycle"
+    elif failure == "stale_pending":
+        tiny.custom_info["tiny_merge_pending"] = False
+    else:
+        tiny.custom_info["tiny_merge_remaining_amount"] = "-0.08"
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+
+
+def test_reconcile_suppresses_new_tiny_entries_without_touching_l1_tp():
+    from tiny_executor_regression import l1_band, standard_info
+
+    controller = make_tiny_controller()
+    controller._tiny_coordinator.state = TinyState.RECONCILE
+    parent = standard_info("l1-buy", TradeType.BUY, trading=True)
+    parent.custom_info.update(take_profit_order_open=True, take_profit_order_price="705")
+    controller.executors_info = [parent]
+
+    assert controller.tiny_actions_for_l1(l1_band(), Decimal("700"), 100.0) == []
+    assert parent.custom_info["take_profit_order_open"] is True
+    assert parent.custom_info["take_profit_order_price"] == "705"
+
+
+def test_real_parent_lookup_uses_configured_l1_id_and_direction():
+    from tiny_executor_regression import l1_band, standard_info, tiny_info
+
+    controller = make_tiny_controller()
+    band = l1_band()
+    config = controller.build_tiny_executor_config(TradeType.BUY, band, Decimal("700"))
+    tiny = tiny_info(config, filled="0.2", entry_finished=True)
+    tiny.custom_info.update(
+        tiny_merge_ready=True,
+        tiny_merge_remaining_amount=Decimal("0.08"),
+        tiny_merge_cost_quote=Decimal("7.92"),
+    )
+    parent = standard_info("l1-buy", TradeType.SELL, trading=True)
+    parent.custom_info.update(close_type=None, take_profit_order_open=True)
+    controller.executors_info = [tiny, parent, standard_info("other-l1", TradeType.BUY)]
+    controller._tiny_coordinator.state = TinyState.MERGE_CANCELLING
+    controller._tiny_coordinator.cycle_id = config.tiny.cycle_id
+    controller._tiny_coordinator.merge_id = "merge-1"
+    controller._tiny_coordinator.merge_source_executor_id = tiny.id
+
+    actions = controller.tiny_merge_actions()
+    assert isinstance(actions[0], RestoreTinyExitAction)
+    assert actions[0].executor_id == tiny.id
+
+    parent.config.side = TradeType.BUY
+    assert controller.tiny_merge_actions()[0].executor_id == "l1-buy"
+
+
+def test_parent_lost_after_merge_action_reconciles_instead_of_restoring():
+    controller, _, _ = make_merge_ready_controller()
+    assert isinstance(controller.tiny_merge_actions()[0], MergeTinyPositionAction)
+
+    controller._tiny_parent_l1_executor = MagicMock(return_value=None)
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+
+
+def test_applied_merge_with_done_parent_reconciles_without_finalize_or_restore():
+    controller, _, parent = make_merge_ready_controller()
+    parent.is_done = True
+    parent.is_active = False
+    parent.custom_info.update(
+        applied_tiny_merge_ids=["merge-1"],
+        take_profit_order_open=False,
+        remaining_position_amount=Decimal("0"),
+    )
+
+    assert controller.tiny_merge_actions() == []
+    assert controller._tiny_coordinator.state == TinyState.RECONCILE
+
+
+def make_acknowledged_merged_l1():
+    l1 = make_l1_with_tp()
+    assert merge(l1)
+    cancel_order(l1, "tp-order")
+    create_tp_order(l1, "merged-tp", Decimal("1.08"), Decimal("110"))
+    return l1
+
+
+def test_merged_l1_exposes_total_remaining_and_unchanged_original_tp():
+    l1 = make_acknowledged_merged_l1()
+
+    info = l1.get_custom_info()
+    assert l1.amount_to_close == Decimal("1.08")
+    assert l1.config.triple_barrier_config.take_profit == Decimal("0.001")
+    assert l1._take_profit_limit_order.price == Decimal("110")
+    assert info["merged_tiny_remaining_amount"] == Decimal("0.08")
+    assert info["merged_tiny_cycle_ids"] == ["tiny-1"]
+    assert info["applied_tiny_merge_ids"] == ["merge-1"]
+
+
+def test_merged_early_stop_closes_total_and_allocates_fill_to_virtual_lots():
+    import asyncio
+
+    l1 = make_acknowledged_merged_l1()
+    l1.early_stop()
+    asyncio.run(l1.control_close_order())
+
+    close = l1._strategy.sell.call_args_list[-1].args
+    assert close[2] == Decimal("1.08")
+    assert close[3] == OrderType.MARKET
+    fill_order(l1, "unused-tp", "0.54", "109", "early-stop-fill", TradeType.SELL)
+
+    assert l1.amount_to_close == Decimal("0.54")
+    assert l1.merged_exit_lots["l1-1"].exited_amount == Decimal("0.50")
+    assert l1.merged_exit_lots["tiny-source"].exited_amount == Decimal("0.04")
+    assert l1.merged_exit_lots["tiny-source"].remaining_amount == Decimal("0.04")
+
+
+def test_merged_loss_exit_uses_total_and_proportionally_updates_tiny_lot():
+    from unittest.mock import patch
+
+    from hummingbot.strategy_v2.executors.position_executor.loss_exit import LossExitState
+
+    l1 = make_acknowledged_merged_l1()
+    l1._loss_exit = MagicMock()
+    l1._loss_exit.state = LossExitState.ACTIVATING
+    l1._loss_exit_activated = True
+    l1._strategy.sell.side_effect = ["loss-exit"]
+    with patch.object(PositionExecutor, "_get_loss_exit_price", return_value=Decimal("90")):
+        l1._place_loss_exit_order()
+
+    loss_exit = l1._strategy.sell.call_args_list[-1].args
+    assert loss_exit[2] == Decimal("1.08")
+    assert loss_exit[4] == Decimal("90")
+    fill_order(l1, "loss-exit", "0.54", "90", "loss-exit-fill", TradeType.SELL)
+    assert l1.amount_to_close == Decimal("0.54")
+    assert l1.merged_exit_lots["tiny-source"].exited_amount == Decimal("0.04")
+
+
+def test_merged_position_hold_cancels_only_l1_tp_and_keeps_total_without_market_close():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    l1 = make_acknowledged_merged_l1()
+    l1._sleep = AsyncMock()
+    l1._strategy.cancel.reset_mock()
+    sell_count = l1._strategy.sell.call_count
+
+    l1.early_stop(keep_position=True)
+    asyncio.run(l1.control_shutdown_process())
+
+    assert l1.close_type == CloseType.POSITION_HOLD
+    assert l1.amount_to_close == Decimal("1.08")
+    assert l1._close_order is None
+    assert l1._strategy.sell.call_count == sell_count
+    assert l1._strategy.cancel.call_count == 2
+    l1._strategy.cancel.assert_any_call(
+        connector_name="binance_paper_trade", trading_pair="ETH-USDT", order_id="merged-tp"
+    )
+
+    from hummingbot.strategy_v2.executors.executor_orchestrator import PositionHold
+
+    complete_order(l1, "open-order", "1")
+    cancel_order(l1, "merged-tp")
+    asyncio.run(l1.control_shutdown_process())
+    held = PositionHold("binance_paper_trade", "ETH-USDT", TradeType.BUY)
+    held.add_orders_from_executor(SimpleNamespace(
+        id=l1.config.id, config=l1.config,
+        custom_info={"held_position_orders": l1._held_position_orders},
+    ))
+    assert held.net_amount_base == Decimal("1.08")
+    assert held.buy_amount_base == Decimal("1.08")
+    assert held.sell_amount_base == Decimal("0")
+
+
+def test_merged_position_hold_does_not_double_count_combined_exit_fills():
+    from hummingbot.strategy_v2.executors.executor_orchestrator import PositionHold
+
+    l1 = make_acknowledged_merged_l1()
+    fill_order(l1, "merged-tp", "0.54", "110", "combined-exit", TradeType.SELL)
+    l1._held_position_orders = l1._collect_held_position_orders()
+
+    held = PositionHold("binance_paper_trade", "ETH-USDT", TradeType.BUY)
+    held.add_orders_from_executor(SimpleNamespace(
+        id=l1.config.id, config=l1.config,
+        custom_info={"held_position_orders": l1._held_position_orders},
+    ))
+
+    assert l1.amount_to_close == Decimal("0.54")
+    assert held.net_amount_base == Decimal("0.54")
+    assert held.buy_amount_base == Decimal("1.08")
+    assert held.sell_amount_base == Decimal("0.54")
+
+
+def test_effectivization_targets_only_merged_l1_with_position_hold():
+    from tiny_executor_regression import standard_info
+
+    controller = make_tiny_controller()
+    merged_l1 = standard_info("l1-parent", TradeType.BUY, trading=True)
+    merged_l1.custom_info.update(
+        merged_tiny_remaining_amount=Decimal("0.08"),
+        merged_tiny_cycle_ids=["tiny-1"],
+        remaining_position_amount=Decimal("1.08"),
+    )
+    controller.processed_data = {
+        "executors_to_refresh": [], "executors_to_effectivize": [merged_l1],
+    }
+
+    actions = controller.stop_actions_proposal()
+
+    assert len(actions) == 1
+    assert actions[0].executor_id == "l1-parent"
+    assert actions[0].keep_position is True
