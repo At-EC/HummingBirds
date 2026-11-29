@@ -93,6 +93,7 @@ class ExecutorRuntimeRestorer:
                 ExecutorRuntimeRestorer._fill_record(trade_id, fill, order.trading_pair)
                 for trade_id, fill in (order.order_fills.items() if order is not None else [])
             ]
+            record["fees_quote"] = str(tracked.cum_fees_quote)
         return record
 
     @staticmethod
@@ -139,8 +140,25 @@ class ExecutorRuntimeRestorer:
         seen = {fill["trade_id"] for fill in fills}
         for (order_id, trade_id), event in executor._tiny_exit_fill_events.items():
             if order_id == record["client_order_id"] and trade_id not in seen:
-                fills.append(cls._event_fill_record(trade_id, event))
+                fill = cls._event_fill_record(trade_id, event)
+                fills.append(fill)
                 seen.add(trade_id)
+                record["fees_quote"] = str(
+                    Decimal(record.get("fees_quote", "0")) + Decimal(fill["fee_quote"])
+                )
+
+    @classmethod
+    def _attach_tiny_aggregate_baseline(cls, record, executor) -> None:
+        if record is None:
+            return
+        baseline = executor._tiny_exit_aggregate_baselines.get(record["client_order_id"])
+        if baseline is not None:
+            record["aggregate_baseline"] = {
+                "filled_base": str(baseline["filled_base"]),
+                "filled_quote": str(baseline["filled_quote"]),
+                "fees_quote": str(baseline["fees_quote"]),
+                "trade_ids": sorted(baseline["trade_ids"]),
+            }
 
     @classmethod
     def _snapshot_tiny_history(cls, executor) -> list:
@@ -235,12 +253,15 @@ class ExecutorRuntimeRestorer:
         }
         if config.tiny is not None:
             cls._append_tiny_exit_events(take_profit_order, executor)
+            cls._attach_tiny_aggregate_baseline(take_profit_order, executor)
             record["tiny_historical_exit_orders"] = cls._snapshot_tiny_history(executor)
+            record["tiny_exit_history_version"] = 1
+            record["tiny_exit_history_complete"] = True
         return record
 
     @classmethod
     def _restore_order(cls, record: dict, snapshot: RecoveredOrderSnapshot,
-                       trading_pair: str, position_action: PositionAction) -> TrackedOrder:
+                       trading_pair: str, position_action: PositionAction, executor=None) -> TrackedOrder:
         if snapshot.status == "UNKNOWN":
             raise RecoveryBlocked(f"Order state is unknown: {record['client_order_id']}")
         if snapshot.client_order_id != record["client_order_id"]:
@@ -264,7 +285,9 @@ class ExecutorRuntimeRestorer:
             position=position_action,
         )
         order.executed_amount_base = snapshot.filled_amount
-        order.executed_amount_quote = snapshot.filled_amount * snapshot.price
+        order.executed_amount_quote = Decimal(str(record.get(
+            "executed_amount_quote", snapshot.filled_amount * snapshot.price
+        )))
         order.last_update_timestamp = snapshot.updated_at
         quote_asset = trading_pair.split("-")[1]
         for fill in record.get("fills", []):
@@ -284,6 +307,48 @@ class ExecutorRuntimeRestorer:
                     flat_fees=([TokenAmount(quote_asset, fee_quote)] if fee_quote > 0 else []),
                 ),
             )
+        if executor is not None and executor._is_paper_trade():
+            executor._paper_trade_orders[order.client_order_id] = order
+        if executor is None or executor.config.tiny is None:
+            tracked = TrackedOrder(order_id=snapshot.client_order_id)
+            tracked.order = order
+            return tracked
+        detailed_base = sum(
+            (fill.fill_base_amount for fill in order.order_fills.values()), Decimal("0")
+        )
+        detailed_quote = sum(
+            (fill.fill_quote_amount for fill in order.order_fills.values()), Decimal("0")
+        )
+        detailed_fees = sum(
+            (fill.fee.fee_amount_in_token(
+                trading_pair, fill.fill_price, fill.fill_base_amount, quote_asset
+            ) for fill in order.order_fills.values()),
+            Decimal("0"),
+        )
+        baseline_record = record.get("aggregate_baseline")
+        if baseline_record is None:
+            baseline_record = {
+                "filled_base": snapshot.filled_amount - detailed_base,
+                "filled_quote": order.executed_amount_quote - detailed_quote,
+                "fees_quote": (
+                    Decimal(str(record["fees_quote"])) - detailed_fees
+                    if "fees_quote" in record else Decimal("0")
+                ),
+                "trade_ids": sorted(set(
+                    record.get("fill_checkpoint", {}).get("trade_ids", [])
+                ) - set(order.order_fills)),
+            }
+        baseline = {
+            "filled_base": Decimal(str(baseline_record.get("filled_base", 0))),
+            "filled_quote": Decimal(str(baseline_record.get("filled_quote", 0))),
+            "fees_quote": Decimal(str(baseline_record.get("fees_quote", 0))),
+            "trade_ids": set(baseline_record.get("trade_ids", [])),
+        }
+        if any(baseline[field] < 0 for field in ("filled_base", "filled_quote", "fees_quote")):
+            raise RecoveryBlocked("Aggregate fill baseline is negative")
+        if (any(baseline[field] > 0 for field in ("filled_base", "filled_quote", "fees_quote"))
+                or baseline["trade_ids"] or "aggregate_baseline" in record):
+            executor._tiny_exit_aggregate_baselines[order.client_order_id] = baseline
         tracked = TrackedOrder(order_id=snapshot.client_order_id)
         tracked.order = order
         return tracked
@@ -305,7 +370,7 @@ class ExecutorRuntimeRestorer:
             updated_at=float(record.get("updated_at") or 0),
         )
         tracked = cls._restore_order(
-            record, snapshot, executor.config.trading_pair, executor.close_position_action
+            record, snapshot, executor.config.trading_pair, executor.close_position_action, executor=executor
         )
         tracked.order.executed_amount_quote = Decimal(str(record["executed_amount_quote"]))
         return tracked
@@ -417,6 +482,7 @@ class ExecutorRuntimeRestorer:
                 snapshots[open_record["client_order_id"]],
                 executor.config.trading_pair,
                 PositionAction.OPEN,
+                executor=executor,
             )
         tp_record = record.get("take_profit_order")
         if tp_record is not None:
@@ -425,7 +491,8 @@ class ExecutorRuntimeRestorer:
                 raise RecoveryBlocked(f"TP snapshot is missing: {order_id}")
             snapshot = snapshots[order_id]
             tracked = cls._restore_order(
-                tp_record, snapshot, executor.config.trading_pair, executor.close_position_action
+                tp_record, snapshot, executor.config.trading_pair,
+                executor.close_position_action, executor=executor,
             )
             if snapshot.status in ("OPEN", "PARTIALLY_FILLED"):
                 executor._take_profit_limit_order = tracked
@@ -448,7 +515,7 @@ class ExecutorRuntimeRestorer:
             else:
                 tracked = cls._restore_order(
                     exit_record, snapshots[order_id], executor.config.trading_pair,
-                    executor.close_position_action,
+                    executor.close_position_action, executor=executor,
                 )
             executor._loss_exit_orders[order_id] = tracked
         executor._loss_exit_terminal_order_ids.update(record.get("terminal_order_ids", []))

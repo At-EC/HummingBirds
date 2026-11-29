@@ -218,9 +218,14 @@ def _validate_fill_ledger(order: dict, *, historical: bool = False):
 
 def _validate_tiny_history(executor: dict, seen_order_ids: set[str]) -> None:
     runtime = executor.get("tiny_runtime")
-    history = executor.get("tiny_historical_exit_orders")
-    if history is not None and runtime is None:
+    history_value = executor.get("tiny_historical_exit_orders")
+    if history_value is not None and runtime is None:
         raise ValueError("Tiny historical exits require Tiny runtime")
+    version = executor.get("tiny_exit_history_version")
+    complete = executor.get("tiny_exit_history_complete")
+    if version is not None or complete is not None:
+        if version != 1 or complete is not True or history_value is None:
+            raise ValueError("Tiny history completeness marker/version is inconsistent")
     live_orders = [
         executor.get(field) for field in ("open_order", "take_profit_order", "close_order")
     ]
@@ -233,7 +238,32 @@ def _validate_tiny_history(executor: dict, seen_order_ids: set[str]) -> None:
         fill_ids = _validate_fill_ledger(order)
         if fill_ids is not None:
             known_trade_ids.update(fill_ids)
-    history = [] if history is None else history
+        if "fees_quote" in order:
+            _decimal(order["fees_quote"], "order fees")
+        baseline = order.get("aggregate_baseline")
+        if baseline is not None:
+            if not isinstance(baseline, dict):
+                raise ValueError("aggregate baseline must be an object")
+            for field in ("filled_base", "filled_quote", "fees_quote"):
+                _decimal(baseline.get(field), f"aggregate baseline {field}")
+            _string_list(baseline.get("trade_ids", []), "aggregate baseline trade_ids")
+    if runtime is not None and history_value is None and version is None:
+        current_tp = executor.get("take_profit_order")
+        merge_order_id = runtime.get("merge_order_id")
+        replaced_terminal_history = bool(
+            runtime.get("merge_restored")
+            or (merge_order_id and (
+                current_tp is None or current_tp.get("client_order_id") != merge_order_id
+            ))
+        )
+        live_ids = {order["client_order_id"] for order in live_orders}
+        unmatched_terminal_ids = set(executor.get("terminal_order_ids", [])) - live_ids
+        terminal_history = any(
+            order.get("status") in {"CANCELED", "FAILED"} for order in live_orders
+        )
+        if replaced_terminal_history or unmatched_terminal_ids or terminal_history:
+            raise ValueError("Tiny legacy historical exit history is incomplete")
+    history = [] if history_value is None else history_value
     if not isinstance(history, list):
         raise ValueError("tiny_historical_exit_orders must be a list")
     for order in history:

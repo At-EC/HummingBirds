@@ -39,10 +39,14 @@ def payload_for(record):
 
 def remove_wave_3_fields(record):
     record.pop("tiny_historical_exit_orders", None)
+    record.pop("tiny_exit_history_version", None)
+    record.pop("tiny_exit_history_complete", None)
     for field in ("open_order", "take_profit_order", "close_order"):
         order = record.get(field)
         if order is not None:
             order.pop("fills", None)
+            order.pop("aggregate_baseline", None)
+            order.pop("fees_quote", None)
     return record
 
 

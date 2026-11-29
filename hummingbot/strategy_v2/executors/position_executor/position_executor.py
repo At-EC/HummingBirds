@@ -109,6 +109,7 @@ class PositionExecutor(ExecutorBase):
         self._tiny_merge_cost_basis = Decimal("0")
         self._tiny_merge_fill_checkpoint: List[str] = []
         self._tiny_exit_fill_events: Dict[tuple, OrderFilledEvent] = {}
+        self._tiny_exit_aggregate_baselines: Dict[str, dict] = {}
         self._tiny_merge_reconciliation_required = False
 
         # Target-side virtual lots and the one in-flight L1 TP replacement.
@@ -798,18 +799,25 @@ class PositionExecutor(ExecutorBase):
             order.amount if order is not None else self._last_take_profit_order_amount
         )
         order_fills = getattr(order, "order_fills", None) if order is not None else None
+        baseline = self._tiny_exit_aggregate_baselines.get(tracked.order_id)
+        baseline_trade_ids = baseline["trade_ids"] if baseline is not None else set()
         if isinstance(order_fills, dict) and order_fills:
-            filled_base = sum(
-                (fill.fill_base_amount for fill in order_fills.values()), Decimal("0")
+            filled_base = baseline["filled_base"] if baseline is not None else Decimal("0")
+            filled_base += sum(
+                (fill.fill_base_amount for fill_id, fill in order_fills.items()
+                 if fill_id not in baseline_trade_ids),
+                Decimal("0"),
             )
-            current_fill_ids = set(order_fills)
+            current_fill_ids = set(order_fills) | baseline_trade_ids
         else:
-            filled_base = tracked.executed_amount_base
-            current_fill_ids = set()
+            filled_base = (
+                baseline["filled_base"] if baseline is not None else tracked.executed_amount_base
+            )
+            current_fill_ids = baseline_trade_ids
         for (order_id, fill_id), event in self._tiny_exit_fill_events.items():
             if order_id != tracked.order_id or fill_id in current_fill_ids:
                 continue
-            if not order_fills and tracked.executed_amount_base > 0:
+            if baseline is None and not order_fills and tracked.executed_amount_base > 0:
                 continue  # Aggregate-only connectors already include this event.
             filled_base += event.amount
         if order is not None and order.is_filled:
@@ -940,6 +948,14 @@ class PositionExecutor(ExecutorBase):
         orders = self._current_exit_orders()
         for tracked in orders.values():
             order = tracked.order
+            baseline = self._tiny_exit_aggregate_baselines.get(tracked.order_id)
+            baseline_trade_ids = set()
+            if baseline is not None:
+                filled_base += baseline["filled_base"]
+                filled_quote += baseline["filled_quote"]
+                fees_quote += baseline["fees_quote"]
+                baseline_trade_ids = baseline["trade_ids"]
+                checkpoint.update(baseline_trade_ids)
             order_fills = getattr(order, "order_fills", None)
             if isinstance(order_fills, dict) and order_fills:
                 for fill_id, fill in order_fills.items():
@@ -951,7 +967,7 @@ class PositionExecutor(ExecutorBase):
                     fees_quote += fill.fee.fee_amount_in_token(
                         self.config.trading_pair, fill.fill_price, fill.fill_base_amount, quote_asset
                     )
-            else:
+            elif baseline is None:
                 amount = tracked.executed_amount_base
                 quote = tracked.executed_amount_quote
                 if amount > 0 and quote == 0:
