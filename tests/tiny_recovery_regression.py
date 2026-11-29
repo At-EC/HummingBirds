@@ -1,0 +1,575 @@
+import asyncio
+from copy import deepcopy
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from controllers.generic.pmm_mister_tiny import TinyCoordinator, TinyState
+from executor_recovery_store_regression import valid_payload
+from hummingbot.strategy_v2.controllers.executor_recovery import (
+    ExecutorRecoveryStore,
+    RecoveredOrderSnapshot,
+    validate_recovery_payload,
+)
+from hummingbot.strategy_v2.controllers.recovery_coordinator import RecoveryCoordinator
+from hummingbot.strategy_v2.executors.position_executor.recovery import ExecutorRuntimeRestorer
+from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executors import CloseType
+from order_budget_executor_regression import make_executor
+from tiny_executor_regression import make_tiny_controller, tiny_info
+from tiny_merge_regression import (
+    cancel_order,
+    create_tp_order,
+    make_l1_with_tp,
+    make_tiny_with_tp,
+    merge,
+)
+
+
+def restored_executor(original):
+    restored = make_executor(id=original.config.id)
+    restored.config = original.config
+    return restored
+
+
+def snapshots_for(record):
+    snapshots = {}
+    orders = [
+        record.get(field)
+        for field in ("open_order", "take_profit_order", "close_order")
+    ]
+    orders.extend(record.get("loss_exit_orders", []))
+    for order in orders:
+        if order is None:
+            continue
+        original = Decimal(str(order["original_amount"]))
+        filled = Decimal(str(order["filled_amount"]))
+        snapshots[order["client_order_id"]] = RecoveredOrderSnapshot(
+            client_order_id=order["client_order_id"],
+            exchange_order_id=order.get("exchange_order_id"),
+            side=order["side"],
+            order_type=order["order_type"],
+            price=Decimal(str(order["price"])),
+            original_amount=original,
+            filled_amount=filled,
+            remaining_amount=original - filled,
+            status=order.get("status") or ("FILLED" if filled == original else "OPEN"),
+            updated_at=float(order.get("updated_at") or 100),
+        )
+    return snapshots
+
+
+def restore_from_snapshot(original):
+    record = original.snapshot_recovery_state()
+    restored = restored_executor(original)
+    ExecutorRuntimeRestorer.restore(restored, record, snapshots_for(record))
+    return restored, record
+
+
+def namespace_order_ids(record, prefix):
+    record = deepcopy(record)
+    mapping = {}
+    orders = [record.get(field) for field in ("open_order", "take_profit_order", "close_order")]
+    orders.extend(record.get("loss_exit_orders", []))
+    for order in orders:
+        if order is None:
+            continue
+        old_id = order["client_order_id"]
+        mapping[old_id] = f"{prefix}-{old_id}"
+        order["client_order_id"] = mapping[old_id]
+    runtime = record.get("tiny_runtime")
+    if runtime is not None:
+        for field in ("entry_order_id", "merge_order_id"):
+            if runtime.get(field) in mapping:
+                runtime[field] = mapping[runtime[field]]
+    record["terminal_order_ids"] = [mapping.get(value, value) for value in record["terminal_order_ids"]]
+    record["applied_tiny_merge_order_ids"] = {
+        merge_id: mapping.get(order_id, order_id)
+        for merge_id, order_id in record["applied_tiny_merge_order_ids"].items()
+    }
+    if record.get("pending_l1_merge_order_id") in mapping:
+        record["pending_l1_merge_order_id"] = mapping[record["pending_l1_merge_order_id"]]
+    record["merged_exit_fill_ids"] = [
+        [mapping.get(order_id, order_id), fill_id]
+        for order_id, fill_id in record["merged_exit_fill_ids"]
+    ]
+    record["merged_exit_order_fees"] = {
+        mapping.get(order_id, order_id): fees
+        for order_id, fees in record["merged_exit_order_fees"].items()
+    }
+    return record
+
+
+def merge_recovery_payload():
+    source = make_tiny_with_tp()
+    assert source.prepare_tiny_merge("tiny-1", "merge-1")
+    cancel_order(source, "tp-order")
+    target = make_l1_with_tp()
+    assert merge(target, amount="0.6", cost="60")
+    cancel_order(target, "tp-order")
+    create_tp_order(target, "merged-tp", Decimal("1.6"), Decimal("110"))
+
+    coordinator = TinyCoordinator()
+    coordinator.restore({
+        "state": "MERGE_CANCELLING",
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "not_before_generation": 1,
+        "cooldown_until": 0,
+        "applied_merge_ids": [],
+        "merge_id": "merge-1",
+        "merge_source_executor_id": source.config.id,
+    })
+    payload = valid_payload()
+    payload.update({
+        "trading_pair": "ETH-USDT",
+        "executors": [
+            namespace_order_ids(source.snapshot_recovery_state(), "source"),
+            namespace_order_ids(target.snapshot_recovery_state(), "l1"),
+        ],
+        "tiny_state": {
+            **coordinator.snapshot(),
+            "merge_dispatch": {
+                "action": "merge-1",
+                "finalize": None,
+                "restore": None,
+            },
+        },
+    })
+    return payload, source, target
+
+
+def test_old_payload_without_tiny_state_is_valid():
+    payload = valid_payload()
+    validate_recovery_payload(payload)
+    assert "tiny_state" not in payload
+
+
+@pytest.mark.parametrize("state", [
+    TinyState.ENTRY_ACTIVE,
+    TinyState.TP_ACTIVE,
+    TinyState.DUAL_EXIT,
+    TinyState.MERGE_CANCELLING,
+    TinyState.RECONCILE,
+])
+def test_coordinator_state_round_trip(state):
+    coordinator = TinyCoordinator()
+    coordinator.restore({
+        "state": state.value,
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "not_before_generation": 1,
+        "cooldown_until": 160,
+        "applied_merge_ids": ["merge-1"],
+        "merge_id": "merge-1" if state == TinyState.MERGE_CANCELLING else None,
+        "merge_source_executor_id": "tiny-source" if state == TinyState.MERGE_CANCELLING else None,
+        "last_error": "reconcile" if state == TinyState.RECONCILE else None,
+    })
+
+    restored = TinyCoordinator()
+    restored.restore(coordinator.snapshot())
+
+    assert restored.state == state
+    assert restored.cycle_id == "tiny-1"
+    assert restored.generation == 2
+    assert restored.not_before_generation == 1
+    assert restored.cooldown_until == 160
+    assert restored.applied_merge_ids == {"merge-1"}
+    assert restored.merge_id == ("merge-1" if state == TinyState.MERGE_CANCELLING else None)
+    assert restored.merge_source_executor_id == (
+        "tiny-source" if state == TinyState.MERGE_CANCELLING else None
+    )
+
+
+def test_merged_checkpoint_restores_cooldown_and_duplicate_suppression():
+    coordinator = TinyCoordinator()
+    coordinator.restore({
+        "state": "MERGED",
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "not_before_generation": 2,
+        "cooldown_until": 160,
+        "applied_merge_ids": ["merge-1"],
+    })
+    before = coordinator.snapshot()
+    coordinator.note_merged("other", "merge-1", 999, 500)
+    assert coordinator.snapshot() == before
+    assert not coordinator.can_start(2, 159)
+    assert coordinator.can_start(3, 160)
+
+
+def test_executor_snapshot_contains_tiny_entry_and_merge_ledgers():
+    source = make_tiny_with_tp()
+    assert source.prepare_tiny_merge("tiny-1", "merge-1")
+    cancel_order(source, "tp-order")
+
+    snapshot = source.snapshot_recovery_state()
+
+    assert snapshot["tiny_runtime"]["entry_finished"] is True
+    assert snapshot["tiny_runtime"]["filled_amount"] == "0.6"
+    assert Decimal(snapshot["tiny_runtime"]["filled_quote"]) == Decimal("60")
+    assert snapshot["tiny_runtime"]["fill_ids"] == ["tiny-entry-fill"]
+    assert snapshot["tiny_runtime"]["merge_pending"] is True
+    assert snapshot["tiny_runtime"]["merge_ready"] is True
+    assert snapshot["tiny_runtime"]["merge_id"] == "merge-1"
+    assert snapshot["tiny_runtime"]["merge_order_id"] == "tp-order"
+    assert snapshot["tiny_runtime"]["fill_checkpoint"] == []
+
+
+def test_merged_executor_snapshot_contains_lots_and_replacement_order_ids():
+    target = make_l1_with_tp()
+    assert merge(target)
+    cancel_order(target, "tp-order")
+    create_tp_order(target, "merged-tp", Decimal("1.08"), Decimal("110"))
+
+    snapshot = target.snapshot_recovery_state()
+
+    tiny_lot = next(lot for lot in snapshot["merged_exit_lots"] if lot["lot_id"] == "tiny-source")
+    assert tiny_lot["cycle_id"] == "tiny-1"
+    assert tiny_lot["remaining_amount"] == "0.08"
+    assert snapshot["applied_tiny_merge_ids"] == ["merge-1"]
+    assert snapshot["applied_tiny_merge_order_ids"] == {"merge-1": "merged-tp"}
+    assert snapshot["pending_l1_merge"] is None
+    assert snapshot["merged_exit_totals"]["remaining_amount"] == "1.08"
+
+
+def test_merge_in_progress_restart_restores_without_duplicate_tp_or_position_hold():
+    payload, source, target = merge_recovery_payload()
+    validate_recovery_payload(payload)
+    restored_source = restored_executor(source)
+    restored_target = restored_executor(target)
+    ExecutorRuntimeRestorer.restore(
+        restored_source, payload["executors"][0], snapshots_for(payload["executors"][0])
+    )
+    ExecutorRuntimeRestorer.restore(
+        restored_target, payload["executors"][1], snapshots_for(payload["executors"][1])
+    )
+
+    assert restored_source._tiny_merge_pending
+    assert restored_source._tiny_merge_ready
+    assert restored_source.close_type != CloseType.POSITION_HOLD
+    assert restored_source.status == RunnableStatus.RUNNING
+    assert restored_source._take_profit_limit_order is None
+    assert restored_target.has_acknowledged_tiny_merge("merge-1")
+    assert restored_target._take_profit_limit_order.order_id == payload["executors"][1][
+        "applied_tiny_merge_order_ids"
+    ]["merge-1"]
+
+    assert not restored_target.merge_tiny_position(
+        "merge-1", "tiny-1", "tiny-source", Decimal("0.6"), Decimal("60")
+    )
+    restored_target._strategy.cancel.assert_not_called()
+    assert restored_source.finalize_tiny_merge("tiny-1", "merge-1", restored_target)
+    restored_source._strategy.sell.assert_not_called()
+    assert restored_source.close_type == CloseType.COMPLETED
+
+
+def test_finalized_tiny_restore_is_terminal_without_new_exit_order():
+    _, source, target = merge_recovery_payload()
+    restored_source, _ = restore_from_snapshot(source)
+    restored_target, _ = restore_from_snapshot(target)
+    assert restored_source.finalize_tiny_merge("tiny-1", "merge-1", restored_target)
+
+    final_record = restored_source.snapshot_recovery_state()
+    final_source = restored_executor(restored_source)
+    ExecutorRuntimeRestorer.restore(final_source, final_record, snapshots_for(final_record))
+
+    assert final_source._tiny_merge_finalized
+    assert final_source.close_type == CloseType.COMPLETED
+    assert final_source.status == RunnableStatus.TERMINATED
+    assert final_source._take_profit_limit_order is None
+    final_source._strategy.sell.assert_not_called()
+
+
+def test_pending_l1_merge_checkpoint_round_trip_does_not_replace_twice():
+    target = make_l1_with_tp()
+    assert merge(target)
+    record = target.snapshot_recovery_state()
+
+    restored = restored_executor(target)
+    ExecutorRuntimeRestorer.restore(restored, record, snapshots_for(record))
+
+    assert restored._pending_l1_merge.merge_id == "merge-1"
+    assert restored._pending_l1_merge_order_id == "tp-order"
+    assert restored._pending_l1_merge_cost_quote == Decimal("8")
+    assert restored._take_profit_limit_order.order_id == "tp-order"
+    assert not restored.merge_tiny_position(
+        "merge-1", "tiny-1", "tiny-source", Decimal("0.08"), Decimal("8")
+    )
+    restored._strategy.cancel.assert_not_called()
+
+
+def test_controller_tiny_snapshot_restores_merge_dispatch_checkpoints():
+    controller = make_tiny_controller()
+    controller._tiny_coordinator.restore({
+        "state": "MERGE_CANCELLING",
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "merge_id": "merge-1",
+        "merge_source_executor_id": "tiny-source",
+    })
+    controller._tiny_merge_action_sent = "merge-1"
+    controller._tiny_merge_finalize_sent = "merge-1"
+    controller._tiny_merge_restore_sent = "merge-1"
+
+    state = controller.snapshot_tiny_state()
+    restored = make_tiny_controller()
+    restored.restore_tiny_state(state)
+
+    assert restored._tiny_coordinator.snapshot() == controller._tiny_coordinator.snapshot()
+    assert restored._tiny_merge_action_sent == "merge-1"
+    assert restored._tiny_merge_finalize_sent == "merge-1"
+    assert restored._tiny_merge_restore_sent == "merge-1"
+
+
+def test_restore_rejects_conflicting_coordinator_and_source_checkpoint():
+    payload, _, _ = merge_recovery_payload()
+    payload["tiny_state"]["merge_id"] = "other-merge"
+    with pytest.raises(ValueError, match="merge"):
+        validate_recovery_payload(payload)
+
+
+def test_restore_rejects_missing_merge_parent():
+    payload, _, _ = merge_recovery_payload()
+    payload["executors"] = [payload["executors"][0]]
+    with pytest.raises(ValueError, match="parent"):
+        validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("field,value,match", [
+    ("state", "UNKNOWN", "state"),
+    ("generation", -1, "generation"),
+    ("generation", float("inf"), "generation"),
+    ("not_before_generation", -1, "generation"),
+    ("cooldown_until", float("nan"), "cooldown"),
+    ("cooldown_until", -1, "cooldown"),
+])
+def test_invalid_coordinator_fields_block_recovery(field, value, match):
+    payload, _, _ = merge_recovery_payload()
+    payload["tiny_state"][field] = value
+    with pytest.raises(ValueError, match=match):
+        validate_recovery_payload(payload)
+
+
+def test_duplicate_merge_ids_are_rejected():
+    payload, _, _ = merge_recovery_payload()
+    payload["tiny_state"]["applied_merge_ids"] = ["merge-1", "merge-1"]
+    with pytest.raises(ValueError, match="duplicate merge"):
+        validate_recovery_payload(payload)
+
+    payload, _, _ = merge_recovery_payload()
+    payload["executors"][1]["applied_tiny_merge_ids"] = ["merge-1", "merge-1"]
+    with pytest.raises(ValueError, match="duplicate merge"):
+        validate_recovery_payload(payload)
+
+
+def test_tiny_runtime_cycle_must_match_immutable_config():
+    payload, _, _ = merge_recovery_payload()
+    payload["executors"][0]["executor_config"]["tiny"]["cycle_id"] = "other-cycle"
+    with pytest.raises(ValueError, match="cycle"):
+        validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("remaining_amount", "-0.1"),
+    ("exited_amount", "-0.1"),
+    ("entry_quote", "-1"),
+    ("exit_quote", "-1"),
+    ("fees_quote", "-1"),
+    ("remaining_amount", "NaN"),
+])
+def test_virtual_lot_amounts_must_be_finite_and_nonnegative(field, value):
+    payload, _, _ = merge_recovery_payload()
+    payload["executors"][1]["merged_exit_lots"][1][field] = value
+    with pytest.raises(ValueError, match="lot"):
+        validate_recovery_payload(payload)
+
+
+def test_virtual_lot_base_quote_and_fee_totals_are_conserved():
+    payload, _, _ = merge_recovery_payload()
+    target = payload["executors"][1]
+    original = deepcopy(target["merged_exit_totals"])
+    for field in ("remaining_amount", "exited_amount", "entry_quote", "exit_quote", "fees_quote"):
+        target["merged_exit_totals"][field] = str(Decimal(original[field]) + Decimal("1"))
+        with pytest.raises(ValueError, match="conservation"):
+            validate_recovery_payload(payload)
+        target["merged_exit_totals"][field] = original[field]
+
+
+def test_unknown_order_blocks_tiny_recovery_before_any_restore_or_cancel():
+    payload, _, _ = merge_recovery_payload()
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        store = ExecutorRecoveryStore("bot-a", Path(directory))
+        store.save(payload)
+        adapter = MagicMock()
+        adapter.fetch_open_order_ids = AsyncMock(return_value=set())
+
+        async def unknown_snapshot(order_id):
+            for record in payload["executors"]:
+                snapshots = snapshots_for(record)
+                if order_id in snapshots:
+                    snapshot = snapshots[order_id]
+                    return RecoveredOrderSnapshot(
+                        **{**snapshot.__dict__, "status": "UNKNOWN"}
+                    )
+            raise AssertionError(order_id)
+
+        adapter.fetch_order_snapshot = AsyncMock(side_effect=unknown_snapshot)
+        restorer = MagicMock()
+        coordinator = RecoveryCoordinator(store, lambda: adapter, restorer)
+        executors = [SimpleNamespace(config=SimpleNamespace(id=record["executor_id"]))
+                     for record in payload["executors"]]
+
+        asyncio.run(coordinator.reconcile(executors))
+
+        assert coordinator.state == "BLOCKED"
+        restorer.restore.assert_not_called()
+        assert not hasattr(adapter, "cancel_order") or not adapter.cancel_order.called
+
+
+def test_atomic_save_failure_preserves_previous_complete_tiny_state():
+    payload, _, _ = merge_recovery_payload()
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        store = ExecutorRecoveryStore("bot-a", Path(directory))
+        store.save(payload)
+        changed = deepcopy(payload)
+        changed["tiny_state"]["cooldown_until"] = 999
+
+        with patch.object(Path, "replace", side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                store.save(changed)
+
+        assert store.load() == payload
+        assert store.load()["tiny_state"]["cooldown_until"] == 0
+
+
+def test_controller_save_failure_marks_blocked_and_keeps_old_tiny_snapshot():
+    payload, _, _ = merge_recovery_payload()
+    controller = make_tiny_controller()
+    controller.recovery_state = "READY"
+    controller._recovery_pending = {}
+    controller._recovery_actions = []
+    controller._recovery_last_snapshots = None
+    controller._recovery_coordinator = MagicMock()
+    controller._recovery_coordinator.store.save.side_effect = OSError("disk full")
+
+    controller.persist_recovery_snapshots(payload["executors"])
+
+    assert controller.recovery_state == "BLOCKED"
+    saved = controller._recovery_coordinator.store.save.call_args.args[0]
+    assert saved["tiny_state"]["state"] == "WAIT_L1"
+
+
+def test_condor_tiny_telemetry_is_compact_and_complete():
+    from hummingbot.core.data_type.common import TradeType
+    from tiny_executor_regression import l1_band
+
+    controller = make_tiny_controller()
+    controller.processed_data = {}
+    config = controller.build_tiny_executor_config(TradeType.BUY, l1_band(), Decimal("700"))
+    tiny = tiny_info(config, filled="0.2", entry_finished=True, tp_open=True, tp_price="705")
+    tiny.custom_info.update(
+        open_order_id="tiny-entry-order",
+        take_profit_order_id="tiny-tp-order",
+    )
+    controller.executors_info = [tiny]
+    controller._tiny_coordinator.restore({
+        "state": "TP_ACTIVE",
+        "cycle_id": config.tiny.cycle_id,
+        "generation": 2,
+        "not_before_generation": 1,
+        "cooldown_until": 160,
+        "last_error": "recoverable warning",
+    })
+
+    info = controller.get_custom_info()
+
+    assert info["tiny_enabled"] is True
+    assert info["tiny_state"] == "TP_ACTIVE"
+    assert info["tiny_cycle_id"] == config.tiny.cycle_id
+    assert info["tiny_l1_generation"] == 2
+    assert info["tiny_open_entry_order_ids"] == []
+    assert info["tiny_take_profit_order_ids"] == ["tiny-tp-order"]
+    assert info["tiny_remaining_amount"] == Decimal("0.2")
+    assert info["tiny_cooldown_remaining"] == 60
+    assert info["tiny_merge_pending"] is False
+    assert info["tiny_last_error"] == "recoverable warning"
+    assert "api_key" not in info
+    assert "secret" not in info
+    assert "tiny_order_history" not in info
+
+
+def test_condor_l1_merged_tiny_fields_remain_small():
+    target = make_l1_with_tp()
+    assert merge(target)
+    cancel_order(target, "tp-order")
+    create_tp_order(target, "merged-tp", Decimal("1.08"), Decimal("110"))
+
+    info = target.get_custom_info()
+
+    assert info["merged_tiny_remaining_amount"] == Decimal("0.08")
+    assert info["merged_tiny_cycle_ids"] == ["tiny-1"]
+
+
+def test_tiny_runtime_cycle_field_must_match_config():
+    payload, _, _ = merge_recovery_payload()
+    payload["executors"][0]["tiny_runtime"]["cycle_id"] = "other-cycle"
+    with pytest.raises(ValueError, match="cycle"):
+        validate_recovery_payload(payload)
+
+
+def test_canceled_pending_parent_merge_resumes_one_replacement_before_start():
+    target = make_l1_with_tp()
+    assert merge(target)
+    record = target.snapshot_recovery_state()
+    snapshots = snapshots_for(record)
+    tp = snapshots["tp-order"]
+    snapshots["tp-order"] = RecoveredOrderSnapshot(
+        **{**tp.__dict__, "status": "CANCELED"}
+    )
+    restored = restored_executor(target)
+    restored._strategy.sell.side_effect = ["merged-tp", "unexpected-duplicate"]
+
+    ExecutorRuntimeRestorer.restore(restored, record, snapshots)
+
+    assert restored.close_type != CloseType.POSITION_HOLD
+    assert restored.status == RunnableStatus.RUNNING
+    assert restored._pending_l1_merge is None
+    assert restored._applied_tiny_merge_ids == {"merge-1"}
+    assert restored._applied_tiny_merge_order_ids == {"merge-1": "merged-tp"}
+    assert restored._take_profit_limit_order.order_id == "merged-tp"
+    assert restored.amount_to_close == Decimal("1.08")
+    restored._strategy.sell.assert_called_once()
+
+
+def test_merge_prepare_checkpoint_before_parent_dispatch_is_valid():
+    source = make_tiny_with_tp()
+    assert source.prepare_tiny_merge("tiny-1", "merge-1")
+    parent = make_l1_with_tp()
+    coordinator = TinyCoordinator()
+    coordinator.restore({
+        "state": "MERGE_CANCELLING",
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "merge_id": "merge-1",
+        "merge_source_executor_id": source.config.id,
+    })
+    payload = valid_payload()
+    payload.update({
+        "trading_pair": "ETH-USDT",
+        "executors": [
+            namespace_order_ids(source.snapshot_recovery_state(), "source"),
+            namespace_order_ids(parent.snapshot_recovery_state(), "l1"),
+        ],
+        "tiny_state": {
+            **coordinator.snapshot(),
+            "merge_dispatch": {"action": None, "finalize": None, "restore": None},
+        },
+    })
+
+    validate_recovery_payload(payload)

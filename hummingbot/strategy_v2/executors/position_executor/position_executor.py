@@ -1730,6 +1730,10 @@ class PositionExecutor(ExecutorBase):
             "close_price": self.close_price,
             "open_order_last_update": self._open_order.last_update_timestamp if self._open_order else None,
             "order_ids": [order.order_id for order in [self._open_order, self._close_order, self._take_profit_limit_order] if order],
+            "open_order_id": self._open_order.order_id if self._open_order else None,
+            "take_profit_order_id": (
+                self._take_profit_limit_order.order_id if self._take_profit_limit_order else None
+            ),
             "take_profit_order_open": bool(self._take_profit_limit_order and self._take_profit_limit_order.is_open),
             "take_profit_order_price": (
                 str(self._take_profit_limit_order.price)

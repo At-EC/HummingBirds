@@ -10,6 +10,13 @@ RECOVERY_SCHEMA_VERSION = 1
 ORDER_STATUSES = {
     "OPEN", "PARTIALLY_FILLED", "FILLED", "CANCELED", "FAILED", "UNKNOWN",
 }
+TINY_STATES = {
+    "WAIT_L1", "ENTRY_ACTIVE", "ENTRY_CLOSING", "TP_ACTIVE", "DUAL_EXIT",
+    "TP_WAIT_REFRESH", "MERGE_CANCELLING", "MERGED", "RECONCILE",
+}
+LOT_TOTAL_FIELDS = (
+    "remaining_amount", "exited_amount", "entry_quote", "exit_quote", "fees_quote",
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,224 @@ def _validate_order(order: dict, seen_order_ids: set[str]) -> None:
         raise ValueError(f"invalid order amounts for {order_id}")
 
 
+def _decimal(value, field: str, *, positive: bool = False) -> Decimal:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be finite and non-negative") from exc
+    if not result.is_finite() or result < 0 or (positive and result <= 0):
+        raise ValueError(f"{field} must be finite and non-negative")
+    return result
+
+
+def _generation(value, field: str) -> int:
+    try:
+        number = _decimal(value, field)
+        result = int(number)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{field} must be a finite non-negative integer") from exc
+    if number != result:
+        raise ValueError(f"{field} must be a finite non-negative integer")
+    return result
+
+
+def _string_list(value, field: str, *, merge_ids: bool = False) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        raise ValueError(f"{field} must be a list of identifiers")
+    if len(set(value)) != len(value):
+        label = "duplicate merge id" if merge_ids else f"duplicate {field} entry"
+        raise ValueError(label)
+    return value
+
+
+def _validate_tiny_state(tiny_state: dict) -> None:
+    if not isinstance(tiny_state, dict):
+        raise ValueError("tiny_state must be an object")
+    state = tiny_state.get("state", "WAIT_L1")
+    if state not in TINY_STATES:
+        raise ValueError(f"invalid Tiny state: {state}")
+    generation = _generation(tiny_state.get("generation", 0), "Tiny generation")
+    _generation(tiny_state.get("not_before_generation", generation), "Tiny not_before_generation")
+    cooldown = tiny_state.get("cooldown_until", 0)
+    try:
+        cooldown_value = float(cooldown)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Tiny cooldown_until must be finite and non-negative") from exc
+    if not math.isfinite(cooldown_value) or cooldown_value < 0:
+        raise ValueError("Tiny cooldown_until must be finite and non-negative")
+    _string_list(tiny_state.get("applied_merge_ids", []), "applied_merge_ids", merge_ids=True)
+    for field in ("cycle_id", "merge_id", "merge_source_executor_id", "last_error"):
+        value = tiny_state.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{field} must be a string or null")
+    if state == "MERGE_CANCELLING" and any(
+            not tiny_state.get(field) for field in ("cycle_id", "merge_id", "merge_source_executor_id")):
+        raise ValueError("MERGE_CANCELLING requires cycle, merge and source checkpoints")
+    dispatch = tiny_state.get("merge_dispatch", {})
+    if not isinstance(dispatch, dict):
+        raise ValueError("merge_dispatch must be an object")
+    for field in ("action", "finalize", "restore"):
+        value = dispatch.get(field)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"merge dispatch {field} must be an identifier or null")
+
+
+def _validate_tiny_runtime(runtime: dict, config: dict) -> None:
+    if not isinstance(runtime, dict):
+        raise ValueError("tiny_runtime must be an object")
+    tiny_config = config.get("tiny")
+    if not isinstance(tiny_config, dict):
+        raise ValueError("tiny_runtime requires Tiny executor config")
+    if runtime.get("cycle_id") != tiny_config.get("cycle_id"):
+        raise ValueError("Tiny runtime cycle and executor config cycle differ")
+    bool_fields = (
+        "entry_finished", "entry_terminal", "merge_pending", "merge_ready",
+        "merge_completed", "merge_finalized", "merge_restored", "merge_reconciled",
+        "reconciliation_required",
+    )
+    for field in bool_fields:
+        if field in runtime and not isinstance(runtime[field], bool):
+            raise ValueError(f"tiny_runtime {field} must be boolean")
+    filled_amount = _decimal(runtime.get("filled_amount", 0), "Tiny filled amount")
+    filled_quote = _decimal(runtime.get("filled_quote", 0), "Tiny filled quote")
+    remaining = _decimal(runtime.get("merge_remaining_amount", 0), "Tiny merge remaining amount")
+    cost = _decimal(runtime.get("merge_cost_basis", 0), "Tiny merge cost basis")
+    if remaining > filled_amount or cost > filled_quote or (filled_amount == 0 and filled_quote != 0):
+        raise ValueError("Tiny entry and merge ledger conservation failed")
+    _string_list(runtime.get("fill_ids", []), "Tiny fill_ids")
+    _string_list(runtime.get("fill_checkpoint", []), "Tiny fill_checkpoint")
+    for field in ("entry_order_id", "merge_id", "merge_order_id"):
+        value = runtime.get(field)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"tiny_runtime {field} must be an identifier or null")
+    if runtime.get("merge_take_profit_price") is not None:
+        _decimal(runtime["merge_take_profit_price"], "Tiny merge TP price", positive=True)
+    if runtime.get("merge_ready") and (
+            not runtime.get("merge_pending") or not runtime.get("merge_reconciled") or remaining <= 0):
+        raise ValueError("Tiny merge-ready receipt is inconsistent")
+    if runtime.get("merge_completed") and remaining != 0:
+        raise ValueError("Tiny merge-completed receipt is inconsistent")
+    if runtime.get("merge_finalized") and runtime.get("merge_pending"):
+        raise ValueError("Finalized Tiny merge cannot remain pending")
+
+
+def _validate_lots(executor: dict) -> None:
+    lots = executor.get("merged_exit_lots", [])
+    if not isinstance(lots, list):
+        raise ValueError("merged_exit_lots must be a list")
+    seen_lots = set()
+    totals = {field: Decimal("0") for field in LOT_TOTAL_FIELDS}
+    for lot in lots:
+        if not isinstance(lot, dict):
+            raise ValueError("virtual lot must be an object")
+        lot_id = lot.get("lot_id")
+        if not isinstance(lot_id, str) or not lot_id or lot_id in seen_lots:
+            raise ValueError("virtual lot IDs must be unique")
+        seen_lots.add(lot_id)
+        for field in LOT_TOTAL_FIELDS:
+            value = _decimal(lot.get(field, 0), f"virtual lot {field}")
+            totals[field] += value
+        if lot.get("cycle_id") is not None and not isinstance(lot.get("cycle_id"), str):
+            raise ValueError("virtual lot cycle_id must be a string or null")
+    if lots:
+        recorded_totals = executor.get("merged_exit_totals")
+        if not isinstance(recorded_totals, dict):
+            raise ValueError("virtual lot conservation totals are required")
+        for field in LOT_TOTAL_FIELDS:
+            recorded = _decimal(recorded_totals.get(field), f"virtual lot total {field}")
+            if recorded != totals[field]:
+                raise ValueError(f"virtual lot base/quote/fee conservation failed for {field}")
+    _string_list(executor.get("applied_tiny_merge_ids", []), "applied_tiny_merge_ids", merge_ids=True)
+    order_ids = executor.get("applied_tiny_merge_order_ids", {})
+    if not isinstance(order_ids, dict) or any(
+            not isinstance(key, str) or not key or not isinstance(value, str) or not value
+            for key, value in order_ids.items()):
+        raise ValueError("applied Tiny merge order IDs must be an identifier map")
+    if set(order_ids) != set(executor.get("applied_tiny_merge_ids", [])):
+        raise ValueError("applied Tiny merge IDs and replacement order IDs differ")
+    fees_by_order = executor.get("merged_exit_order_fees", {})
+    if not isinstance(fees_by_order, dict):
+        raise ValueError("merged exit order fees must be an object")
+    fees = sum((_decimal(value, "virtual lot order fees") for value in fees_by_order.values()), Decimal("0"))
+    if lots and fees != totals["fees_quote"]:
+        raise ValueError("virtual lot fee conservation failed")
+    fill_ids = executor.get("merged_exit_fill_ids", [])
+    if not isinstance(fill_ids, list):
+        raise ValueError("merged_exit_fill_ids must be a list")
+    normalized = []
+    for item in fill_ids:
+        if (not isinstance(item, (list, tuple)) or len(item) != 2
+                or any(not isinstance(value, str) or not value for value in item)):
+            raise ValueError("merged exit fill checkpoint must contain order/fill ID pairs")
+        normalized.append(tuple(item))
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("duplicate merged exit fill checkpoint")
+
+    pending = executor.get("pending_l1_merge")
+    if pending is not None:
+        if not isinstance(pending, dict):
+            raise ValueError("pending_l1_merge must be an object or null")
+        for field in ("merge_id", "cycle_id", "source_executor_id"):
+            if not isinstance(pending.get(field), str) or not pending[field]:
+                raise ValueError(f"pending merge {field} is required")
+        _decimal(pending.get("amount"), "pending merge amount", positive=True)
+        _decimal(pending.get("price"), "pending merge price", positive=True)
+        _decimal(executor.get("pending_l1_merge_cost_quote", 0), "pending merge cost quote")
+        if not executor.get("pending_l1_merge_order_id"):
+            raise ValueError("pending merge order checkpoint is required")
+
+
+def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
+    tiny_state = payload.get("tiny_state")
+    if tiny_state is None or tiny_state.get("state") != "MERGE_CANCELLING":
+        return
+    merge_id = tiny_state["merge_id"]
+    cycle_id = tiny_state["cycle_id"]
+    source_id = tiny_state["merge_source_executor_id"]
+    source = executors_by_id.get(source_id)
+    if source is None:
+        raise ValueError("Tiny merge source is missing")
+    tiny_config = source["executor_config"].get("tiny")
+    if not isinstance(tiny_config, dict) or tiny_config.get("cycle_id") != cycle_id:
+        raise ValueError("Tiny merge source cycle checkpoint conflicts with config")
+    runtime = source.get("tiny_runtime")
+    if not isinstance(runtime, dict) or runtime.get("merge_id") != merge_id:
+        raise ValueError("Tiny coordinator and source merge checkpoints conflict")
+    parent_id = tiny_config.get("parent_l1_executor_id")
+    parent = executors_by_id.get(parent_id)
+    if parent is None:
+        raise ValueError("Tiny merge parent is missing")
+    if parent["executor_config"].get("tiny") is not None:
+        raise ValueError("Tiny merge parent must be an L1 executor")
+    pending = parent.get("pending_l1_merge")
+    applied = parent.get("applied_tiny_merge_ids", [])
+    if pending is not None:
+        expected = {"merge_id": merge_id, "cycle_id": cycle_id, "source_executor_id": source_id}
+        if any(pending.get(field) != value for field, value in expected.items()):
+            raise ValueError("Tiny parent pending merge checkpoint conflicts")
+    elif merge_id not in applied:
+        dispatch_action = tiny_state.get("merge_dispatch", {}).get("action")
+        if (dispatch_action is not None
+                and not runtime.get("merge_completed") and not runtime.get("merge_restored")):
+            raise ValueError("Tiny parent merge receipt is missing")
+    if merge_id in applied:
+        order_id = parent.get("applied_tiny_merge_order_ids", {}).get(merge_id)
+        tp = parent.get("take_profit_order")
+        if not order_id or tp is None or tp.get("client_order_id") != order_id:
+            raise ValueError("Tiny merged replacement order checkpoint is missing")
+        tiny_lot = next((lot for lot in parent.get("merged_exit_lots", [])
+                         if lot.get("lot_id") == source_id), None)
+        if tiny_lot is None or tiny_lot.get("cycle_id") != cycle_id:
+            raise ValueError("Tiny merged virtual lot is missing")
+        original = _decimal(tiny_lot.get("remaining_amount"), "virtual lot remaining") + _decimal(
+            tiny_lot.get("exited_amount"), "virtual lot exited"
+        )
+        if (original != _decimal(runtime.get("merge_remaining_amount"), "Tiny merge remaining")
+                or _decimal(tiny_lot.get("entry_quote"), "virtual lot entry quote")
+                != _decimal(runtime.get("merge_cost_basis"), "Tiny merge cost")):
+            raise ValueError("Tiny merge base/quote conservation failed")
+
+
 def validate_recovery_payload(payload: dict) -> None:
     if not isinstance(payload, dict):
         raise ValueError("recovery payload must be an object")
@@ -77,8 +302,13 @@ def validate_recovery_payload(payload: dict) -> None:
     executors = payload.get("executors")
     if not isinstance(executors, list):
         raise ValueError("executors must be a list")
+    tiny_state = payload.get("tiny_state")
+    if tiny_state is not None:
+        _validate_tiny_state(tiny_state)
     seen_executor_ids = set()
     seen_order_ids = set()
+    executors_by_id = {}
+    merge_owners = {}
     loss_exit_locks = 0
     for executor in executors:
         if not isinstance(executor, dict):
@@ -89,7 +319,9 @@ def validate_recovery_payload(payload: dict) -> None:
         if executor_id in seen_executor_ids:
             raise ValueError(f"duplicate executor id: {executor_id}")
         seen_executor_ids.add(executor_id)
-        if not isinstance(executor.get("executor_config"), dict):
+        executors_by_id[executor_id] = executor
+        config = executor.get("executor_config")
+        if not isinstance(config, dict):
             raise ValueError(f"executor_config is required for {executor_id}")
         for field in ("open_order", "take_profit_order", "close_order"):
             order = executor.get(field)
@@ -104,8 +336,29 @@ def validate_recovery_payload(payload: dict) -> None:
         if not isinstance(loss_exit, dict):
             raise ValueError("loss_exit must be an object")
         loss_exit_locks += bool(loss_exit.get("lock_held", False))
+        runtime = executor.get("tiny_runtime")
+        if runtime is not None:
+            _validate_tiny_runtime(runtime, config)
+        tiny_config = config.get("tiny")
+        if tiny_config is not None:
+            if not isinstance(tiny_config, dict) or not tiny_config.get("cycle_id"):
+                raise ValueError("Tiny executor config cycle is required")
+            _generation(tiny_config.get("parent_l1_generation", 0), "Tiny config generation")
+            if tiny_state is not None and tiny_state.get("cycle_id") != tiny_config.get("cycle_id"):
+                raise ValueError("Tiny runtime cycle and config/coordinator cycle differ")
+        _validate_lots(executor)
+        pending = executor.get("pending_l1_merge")
+        if pending is not None:
+            owner = merge_owners.setdefault(pending["merge_id"], executor_id)
+            if owner != executor_id:
+                raise ValueError("duplicate merge id across L1 executors")
+        for merge_id in executor.get("applied_tiny_merge_ids", []):
+            owner = merge_owners.setdefault(merge_id, executor_id)
+            if owner != executor_id:
+                raise ValueError("duplicate merge id across L1 executors")
     if loss_exit_locks > 1:
         raise ValueError("multiple loss exit locks found")
+    _validate_current_merge(payload, executors_by_id)
 
 
 class ExecutorRecoveryStore:
@@ -133,6 +386,13 @@ class ExecutorRecoveryStore:
             raise ValueError("recovery store controller mismatch")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        temporary.replace(self.path)
+        try:
+            temporary.write_text(json.dumps(payload, sort_keys=True, allow_nan=False), encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            temporary.replace(self.path)
+        except Exception:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

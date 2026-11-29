@@ -34,7 +34,12 @@ class RecoveryCoordinator:
         for record in payload["executors"]:
             snapshots = {}
             for order_id in self._order_ids(record):
-                snapshots[order_id] = await adapter.fetch_order_snapshot(order_id)
+                snapshot = await adapter.fetch_order_snapshot(order_id)
+                if snapshot is None:
+                    raise ValueError(f"Order snapshot is missing: {order_id}")
+                if snapshot.status == "UNKNOWN":
+                    raise ValueError(f"Order state is unknown: {order_id}")
+                snapshots[order_id] = snapshot
             snapshots_by_executor[record["executor_id"]] = snapshots
         if hasattr(adapter, "fetch_open_order_ids"):
             expected_order_ids = {

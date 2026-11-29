@@ -5,6 +5,7 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.strategy_v2.controllers.executor_recovery import RecoveredOrderSnapshot
 from hummingbot.strategy_v2.executors.position_executor.loss_exit import LossExitState
+from hummingbot.strategy_v2.executors.position_executor.tiny import TinyExitLot, TinyMergeReceipt
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -59,6 +60,41 @@ class ExecutorRuntimeRestorer:
             },
         }
 
+    @staticmethod
+    def _snapshot_tiny_runtime(executor) -> dict:
+        return {
+            "cycle_id": executor.config.tiny.cycle_id,
+            "entry_finished": executor._tiny_entry_finished,
+            "entry_order_id": executor._tiny_entry_order_id,
+            "entry_terminal": executor._tiny_entry_terminal,
+            "filled_amount": str(executor._tiny_filled_amount),
+            "filled_quote": str(executor._tiny_filled_quote),
+            "fill_ids": sorted(executor._tiny_fill_ids),
+            "merge_pending": executor._tiny_merge_pending,
+            "merge_id": executor._tiny_merge_id,
+            "merge_order_id": executor._tiny_merge_order_id,
+            "merge_take_profit_price": (
+                str(executor._tiny_merge_take_profit_price)
+                if executor._tiny_merge_take_profit_price is not None else None
+            ),
+            "merge_ready": executor._tiny_merge_ready,
+            "merge_completed": executor._tiny_merge_completed,
+            "merge_finalized": executor._tiny_merge_finalized,
+            "merge_restored": executor._tiny_merge_restored,
+            "merge_reconciled": executor._tiny_merge_reconciled,
+            "merge_remaining_amount": str(executor._tiny_merge_remaining_amount),
+            "merge_cost_basis": str(executor._tiny_merge_cost_basis),
+            "fill_checkpoint": list(executor._tiny_merge_fill_checkpoint),
+            "reconciliation_required": executor._tiny_merge_reconciliation_required,
+        }
+
+    @staticmethod
+    def _snapshot_merged_totals(executor) -> dict:
+        return {
+            field: str(sum((getattr(lot, field) for lot in executor.merged_exit_lots.values()), Decimal("0")))
+            for field in ("remaining_amount", "exited_amount", "entry_quote", "exit_quote", "fees_quote")
+        }
+
     @classmethod
     def snapshot(cls, executor) -> dict:
         config = executor.config
@@ -106,6 +142,28 @@ class ExecutorRuntimeRestorer:
                 "requote_count": loss_exit.requote_count if loss_exit is not None else 0,
                 "reconciliation_required": executor._loss_exit_order_reconciliation_required,
             },
+            "tiny_runtime": cls._snapshot_tiny_runtime(executor) if config.tiny is not None else None,
+            "merged_exit_lots": [
+                executor.merged_exit_lots[lot_id].model_dump(mode="json")
+                for lot_id in sorted(executor.merged_exit_lots)
+            ],
+            "merged_exit_totals": cls._snapshot_merged_totals(executor),
+            "applied_tiny_merge_ids": sorted(executor._applied_tiny_merge_ids),
+            "applied_tiny_merge_order_ids": dict(sorted(executor._applied_tiny_merge_order_ids.items())),
+            "pending_l1_merge": (
+                executor._pending_l1_merge.model_dump(mode="json")
+                if executor._pending_l1_merge is not None else None
+            ),
+            "pending_l1_merge_order_id": executor._pending_l1_merge_order_id,
+            "pending_l1_merge_cost_quote": str(executor._pending_l1_merge_cost_quote),
+            "merged_exit_fill_ids": sorted(
+                [order_id, fill_id] for order_id, fill_id in executor._merged_exit_fill_ids
+            ),
+            "merged_exit_order_fees": {
+                order_id: str(fees)
+                for order_id, fees in sorted(executor._merged_exit_order_fees.items())
+            },
+            "tiny_merge_reconciliation_required": executor._tiny_merge_reconciliation_required,
         }
 
     @classmethod
@@ -139,6 +197,71 @@ class ExecutorRuntimeRestorer:
         tracked = TrackedOrder(order_id=snapshot.client_order_id)
         tracked.order = order
         return tracked
+
+    @staticmethod
+    def _restore_tiny_ledgers(executor, record: dict) -> None:
+        runtime = record.get("tiny_runtime")
+        if runtime is not None:
+            if runtime.get("cycle_id") != executor.config.tiny.cycle_id:
+                raise RecoveryBlocked("Tiny runtime cycle does not match executor config")
+            executor._tiny_entry_finished = bool(runtime.get("entry_finished", False))
+            executor._tiny_entry_order_id = runtime.get("entry_order_id")
+            executor._tiny_entry_terminal = bool(runtime.get("entry_terminal", False))
+            executor._tiny_filled_amount = Decimal(str(runtime.get("filled_amount", "0")))
+            executor._tiny_filled_quote = Decimal(str(runtime.get("filled_quote", "0")))
+            executor._tiny_fill_ids = set(runtime.get("fill_ids", []))
+            executor._tiny_merge_pending = bool(runtime.get("merge_pending", False))
+            executor._tiny_merge_id = runtime.get("merge_id")
+            executor._tiny_merge_order_id = runtime.get("merge_order_id")
+            price = runtime.get("merge_take_profit_price")
+            executor._tiny_merge_take_profit_price = Decimal(str(price)) if price is not None else None
+            executor._tiny_merge_ready = bool(runtime.get("merge_ready", False))
+            executor._tiny_merge_completed = bool(runtime.get("merge_completed", False))
+            executor._tiny_merge_finalized = bool(runtime.get("merge_finalized", False))
+            executor._tiny_merge_restored = bool(runtime.get("merge_restored", False))
+            executor._tiny_merge_reconciled = bool(runtime.get("merge_reconciled", False))
+            executor._tiny_merge_remaining_amount = Decimal(str(runtime.get("merge_remaining_amount", "0")))
+            executor._tiny_merge_cost_basis = Decimal(str(runtime.get("merge_cost_basis", "0")))
+            executor._tiny_merge_fill_checkpoint = list(runtime.get("fill_checkpoint", []))
+            executor._tiny_merge_reconciliation_required = bool(runtime.get("reconciliation_required", False))
+            executor._tiny_exit_fill_events = {}
+            if executor._tiny_merge_finalized:
+                executor.close_type = CloseType.COMPLETED
+                executor.close_timestamp = executor._strategy.current_timestamp
+                executor._status = RunnableStatus.TERMINATED
+                executor._take_profit_limit_order = None
+                executor._close_order = None
+            elif executor._tiny_merge_pending and not executor._tiny_merge_completed:
+                # A terminal Tiny TP cancellation is a merge checkpoint, not a held position.
+                executor.close_type = None
+                executor.close_timestamp = None
+                executor._status = RunnableStatus.RUNNING
+                executor._close_order = None
+            elif (executor._tiny_entry_finished and executor._tiny_entry_terminal
+                  and executor._tiny_filled_amount == 0):
+                executor.close_type = CloseType.COMPLETED
+                executor._status = RunnableStatus.SHUTTING_DOWN
+
+        executor.merged_exit_lots = {
+            lot["lot_id"]: TinyExitLot.model_validate(lot)
+            for lot in record.get("merged_exit_lots", [])
+        }
+        executor._applied_tiny_merge_ids = set(record.get("applied_tiny_merge_ids", []))
+        executor._applied_tiny_merge_order_ids = dict(record.get("applied_tiny_merge_order_ids", {}))
+        pending = record.get("pending_l1_merge")
+        executor._pending_l1_merge = TinyMergeReceipt.model_validate(pending) if pending is not None else None
+        executor._pending_l1_merge_order_id = record.get("pending_l1_merge_order_id")
+        executor._pending_l1_merge_cost_quote = Decimal(str(record.get("pending_l1_merge_cost_quote", "0")))
+        executor._merged_exit_fill_ids = {
+            (order_id, fill_id) for order_id, fill_id in record.get("merged_exit_fill_ids", [])
+        }
+        executor._merged_exit_order_fees = {
+            order_id: Decimal(str(fees))
+            for order_id, fees in record.get("merged_exit_order_fees", {}).items()
+        }
+        executor._tiny_merge_reconciliation_required = bool(
+            record.get("tiny_merge_reconciliation_required", executor._tiny_merge_reconciliation_required)
+        )
 
     @classmethod
     def restore(cls, executor, record: dict,
@@ -212,3 +335,19 @@ class ExecutorRuntimeRestorer:
         executor._loss_exit_order_reconciliation_required = bool(
             loss_record.get("reconciliation_required", False)
         )
+        cls._restore_tiny_ledgers(executor, record)
+        if executor._pending_l1_merge is not None and tp_record is not None:
+            tp_status = snapshots[tp_record["client_order_id"]].status
+            if tp_status == "FILLED":
+                raise RecoveryBlocked("Pending Tiny merge conflicts with filled parent TP")
+            if tp_status in ("CANCELED", "FAILED"):
+                if executor._tiny_merge_reconciliation_required:
+                    raise RecoveryBlocked("Pending Tiny merge requires reconciliation")
+                executor.close_type = None
+                executor.close_timestamp = None
+                executor._status = RunnableStatus.RUNNING
+                executor._close_order = None
+                executor._place_pending_l1_merge()
+                if (executor._tiny_merge_reconciliation_required
+                        or executor._pending_l1_merge is not None):
+                    raise RecoveryBlocked("Unable to resume merged parent TP replacement")

@@ -183,6 +183,32 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             self._tiny_restored_cycle_id = None
         return self._tiny_coordinator
 
+    def snapshot_tiny_state(self) -> dict:
+        coordinator = self._ensure_tiny_state()
+        return {
+            **coordinator.snapshot(),
+            "merge_dispatch": {
+                "action": self._tiny_merge_action_sent,
+                "finalize": self._tiny_merge_finalize_sent,
+                "restore": self._tiny_merge_restore_sent,
+            },
+        }
+
+    def restore_tiny_state(self, data: Optional[dict]) -> None:
+        coordinator = self._ensure_tiny_state()
+        if data is None:
+            return
+        coordinator.restore(data)
+        dispatch = data.get("merge_dispatch", {})
+        self._tiny_merge_action_sent = dispatch.get("action")
+        self._tiny_merge_finalize_sent = dispatch.get("finalize")
+        self._tiny_merge_restore_sent = dispatch.get("restore")
+        self._tiny_l1_generation = max(self._tiny_l1_generation, coordinator.generation)
+        self._tiny_band = None
+        self._tiny_l1_pairs = {}
+        self._tiny_parent_fills = set()
+        self._tiny_restored_cycle_id = None
+
     @staticmethod
     def _tiny_decimal(info: dict, key: str) -> Decimal:
         try:
@@ -969,6 +995,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 self.recovery_state = "READY"
                 return
             self._refresh_loss_exit_recovery_requirement(recovered["payload"])
+            self.restore_tiny_state(recovered["payload"].get("tiny_state"))
             actions = []
             for record in recovered["payload"]["executors"]:
                 executor_id = record["executor_id"]
@@ -999,7 +1026,10 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         if self.recovery_state not in ("READY", "DISABLED"):
             return
         import json
-        comparable = json.dumps(executor_snapshots, sort_keys=True)
+        tiny_state = self.snapshot_tiny_state() if self.config.tiny_enabled else None
+        comparable = json.dumps(
+            {"executors": executor_snapshots, "tiny_state": tiny_state}, sort_keys=True
+        )
         if comparable == self._recovery_last_snapshots:
             return
         payload = {
@@ -1010,6 +1040,8 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             "updated_at": self.market_data_provider.time(),
             "executors": executor_snapshots,
         }
+        if tiny_state is not None:
+            payload["tiny_state"] = tiny_state
         try:
             self._recovery_coordinator.store.save(payload)
         except Exception as error:
@@ -1235,6 +1267,39 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             "loss_exit_active_price": active.custom_info.get("active_exit_price") if active else None,
             "loss_exit_remaining_amount": active.custom_info.get("remaining_exit_amount") if active else None,
         })
-        info.update(OrderBudgetGuard.snapshot(self.config.id, self.market_data_provider.time()))
+        coordinator = self._ensure_tiny_state()
+        tiny_executors = [executor for executor in self.executors_info
+                          if _pmm_mister.tiny_executor_info(executor)]
+        tiny_entry_ids = [
+            executor.custom_info["open_order_id"]
+            for executor in tiny_executors
+            if executor.is_active
+            and not executor.custom_info.get("tiny_entry_finished", False)
+            and executor.custom_info.get("open_order_id")
+        ]
+        tiny_tp_ids = [
+            executor.custom_info["take_profit_order_id"]
+            for executor in tiny_executors
+            if executor.custom_info.get("take_profit_order_open", False)
+            and executor.custom_info.get("take_profit_order_id")
+        ]
+        now = self.market_data_provider.time()
+        info.update({
+            "tiny_enabled": self.config.tiny_enabled,
+            "tiny_state": coordinator.state.value,
+            "tiny_cycle_id": coordinator.cycle_id,
+            "tiny_l1_generation": coordinator.generation,
+            "tiny_open_entry_order_ids": tiny_entry_ids,
+            "tiny_take_profit_order_ids": tiny_tp_ids,
+            "tiny_remaining_amount": sum(
+                (self._tiny_decimal(executor.custom_info, "remaining_position_amount")
+                 for executor in tiny_executors),
+                Decimal("0"),
+            ),
+            "tiny_cooldown_remaining": max(coordinator.cooldown_until - now, 0),
+            "tiny_merge_pending": coordinator.state == TinyState.MERGE_CANCELLING,
+            "tiny_last_error": coordinator.last_error[:200] if coordinator.last_error else None,
+        })
+        info.update(OrderBudgetGuard.snapshot(self.config.id, now))
         info["min_order_amount_quote"] = str(self.config.min_order_amount_quote)
         return info

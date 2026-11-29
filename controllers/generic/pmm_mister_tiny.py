@@ -53,7 +53,33 @@ class TinyCoordinator:
         self.cycle_id = None
         self.cooldown_until = 0.0
         self.applied_merge_ids = set()
+        self.merge_id = None
+        self.merge_source_executor_id = None
         self.last_error = None
+
+    def snapshot(self):
+        return {
+            "state": self.state.value,
+            "cycle_id": self.cycle_id,
+            "generation": self.generation,
+            "not_before_generation": self.not_before_generation,
+            "cooldown_until": self.cooldown_until,
+            "applied_merge_ids": sorted(self.applied_merge_ids),
+            "merge_id": self.merge_id,
+            "merge_source_executor_id": self.merge_source_executor_id,
+            "last_error": self.last_error,
+        }
+
+    def restore(self, data):
+        self.state = TinyState(data.get("state", TinyState.WAIT_L1.value))
+        self.cycle_id = data.get("cycle_id")
+        self.generation = int(data.get("generation", 0))
+        self.not_before_generation = int(data.get("not_before_generation", self.generation))
+        self.cooldown_until = float(data.get("cooldown_until", 0))
+        self.applied_merge_ids = set(data.get("applied_merge_ids", []))
+        self.merge_id = data.get("merge_id")
+        self.merge_source_executor_id = data.get("merge_source_executor_id")
+        self.last_error = data.get("last_error")
 
     def can_start(self, generation: int, now: float) -> bool:
         return (
