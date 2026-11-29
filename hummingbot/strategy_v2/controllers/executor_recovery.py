@@ -171,6 +171,91 @@ def _validate_tiny_runtime(runtime: dict, config: dict) -> None:
         raise ValueError("Finalized Tiny merge cannot remain pending")
 
 
+def _validate_fill_ledger(order: dict, *, historical: bool = False):
+    fills = order.get("fills")
+    if fills is None:
+        if historical:
+            raise ValueError("Tiny historical exit fills are required")
+        return None
+    if not isinstance(fills, list):
+        raise ValueError("order fills must be a list")
+    seen_trade_ids = set()
+    amount_total = Decimal("0")
+    quote_total = Decimal("0")
+    fee_total = Decimal("0")
+    for fill in fills:
+        if not isinstance(fill, dict):
+            raise ValueError("order fill must be an object")
+        trade_id = fill.get("trade_id")
+        if not isinstance(trade_id, str) or not trade_id:
+            raise ValueError("fill trade_id is required")
+        if trade_id in seen_trade_ids:
+            raise ValueError(f"duplicate trade ID in order {order['client_order_id']}")
+        seen_trade_ids.add(trade_id)
+        amount = _decimal(fill.get("amount"), "fill amount", positive=True)
+        price = _decimal(fill.get("price"), "fill price", positive=True)
+        quote = _decimal(fill.get("quote"), "fill quote")
+        fee_total += _decimal(fill.get("fee_quote"), "fill fee")
+        if quote != amount * price:
+            raise ValueError("fill quote does not match amount and price")
+        try:
+            timestamp = float(fill.get("timestamp"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("fill timestamp must be finite") from exc
+        if not math.isfinite(timestamp):
+            raise ValueError("fill timestamp must be finite")
+        amount_total += amount
+        quote_total += quote
+    if historical:
+        if amount_total != _decimal(order.get("filled_amount"), "historical filled amount"):
+            raise ValueError("Tiny historical fill base conservation failed")
+        if quote_total != _decimal(order.get("executed_amount_quote"), "historical quote"):
+            raise ValueError("Tiny historical fill quote conservation failed")
+        if fee_total != _decimal(order.get("fees_quote"), "historical fees"):
+            raise ValueError("Tiny historical fill fee conservation failed")
+    return seen_trade_ids
+
+
+def _validate_tiny_history(executor: dict, seen_order_ids: set[str]) -> None:
+    runtime = executor.get("tiny_runtime")
+    history = executor.get("tiny_historical_exit_orders")
+    if history is not None and runtime is None:
+        raise ValueError("Tiny historical exits require Tiny runtime")
+    live_orders = [
+        executor.get(field) for field in ("open_order", "take_profit_order", "close_order")
+    ]
+    live_orders = [order for order in live_orders if order is not None]
+    live_orders.extend(executor.get("loss_exit_orders", []))
+    known_trade_ids = set()
+    for order in live_orders:
+        checkpoint = order.get("fill_checkpoint", {})
+        known_trade_ids.update(checkpoint.get("trade_ids", []))
+        fill_ids = _validate_fill_ledger(order)
+        if fill_ids is not None:
+            known_trade_ids.update(fill_ids)
+    history = [] if history is None else history
+    if not isinstance(history, list):
+        raise ValueError("tiny_historical_exit_orders must be a list")
+    for order in history:
+        if order.get("record_kind") != "tiny_historical_exit":
+            raise ValueError("historical Tiny exits must use the distinct record_kind")
+        _validate_order(order, seen_order_ids)
+        if order.get("status") not in {"CANCELED", "FAILED", "FILLED"}:
+            raise ValueError("historical Tiny exit order must be terminal")
+        known_trade_ids.update(_validate_fill_ledger(order, historical=True))
+    if runtime is not None:
+        orders_by_id = {order["client_order_id"]: order for order in live_orders + history}
+        for trade_id in runtime.get("fill_checkpoint", []):
+            if trade_id in known_trade_ids:
+                continue
+            if trade_id.endswith(":terminal"):
+                order = orders_by_id.get(trade_id[:-len(":terminal")])
+                if (order is not None and order.get("status") == "FILLED"
+                        and order.get("filled_amount") == order.get("original_amount")):
+                    continue
+            raise ValueError("Tiny historical exit history is incomplete")
+
+
 def _validate_lots(executor: dict) -> None:
     lots = executor.get("merged_exit_lots", [])
     if not isinstance(lots, list):
@@ -355,6 +440,7 @@ def validate_recovery_payload(payload: dict) -> None:
             _generation(tiny_config.get("parent_l1_generation", 0), "Tiny config generation")
             if tiny_state is not None and tiny_state.get("cycle_id") != tiny_config.get("cycle_id"):
                 raise ValueError("Tiny runtime cycle and config/coordinator cycle differ")
+        _validate_tiny_history(executor, seen_order_ids)
         _validate_lots(executor)
         pending = executor.get("pending_l1_merge")
         if pending is not None:
