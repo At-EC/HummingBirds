@@ -85,3 +85,24 @@ def test_entry_fill_moves_coordinator_to_entry_closing():
     assert coordinator.decide_l1(band(), 100, None, True).create_entries
     coordinator.note_entry_filled()
     assert coordinator.state == TinyState.ENTRY_CLOSING
+
+
+def test_duplicate_merge_does_not_mutate_any_coordinator_field():
+    coordinator = TinyCoordinator()
+    assert coordinator.decide_l1(band(4), 90, None, True).create_entries
+    coordinator.note_merged("tiny-1", "merge-1", now=100, cooldown_seconds=60)
+    snapshot = vars(coordinator).copy()
+    snapshot["applied_merge_ids"] = coordinator.applied_merge_ids.copy()
+
+    coordinator.note_merged(
+        "tiny-duplicate", "merge-1", now=999, cooldown_seconds=500,
+    )
+    assert vars(coordinator) == snapshot
+
+    coordinator.note_merged("tiny-2", "merge-2", now=200, cooldown_seconds=30)
+    assert coordinator.cycle_id == "tiny-2"
+    assert coordinator.applied_merge_ids == {"merge-1", "merge-2"}
+    assert coordinator.state == TinyState.MERGED
+    assert coordinator.not_before_generation == 4
+    assert coordinator.cooldown_until == 230
+    assert coordinator.last_error is None

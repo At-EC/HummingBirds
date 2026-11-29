@@ -92,6 +92,8 @@ class TinyCoordinator:
         self.cooldown_until = now + cooldown_seconds
 
     def note_merged(self, cycle_id, merge_id, now, cooldown_seconds):
+        if merge_id in self.applied_merge_ids:
+            return
         self.cycle_id = cycle_id
         self.applied_merge_ids.add(merge_id)
         self.state = TinyState.MERGED
