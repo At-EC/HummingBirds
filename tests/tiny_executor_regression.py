@@ -6,7 +6,12 @@ import pytest
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.core.event.events import BuyOrderCreatedEvent, OrderCancelledEvent, OrderFilledEvent
+from hummingbot.core.event.events import (
+    BuyOrderCreatedEvent,
+    OrderCancelledEvent,
+    OrderFilledEvent,
+    SellOrderCreatedEvent,
+)
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.executors.position_executor.tiny import TinyExecutionConfig
@@ -24,6 +29,7 @@ def attach_tiny(executor):
     )
     connector = executor.connectors[executor.config.connector_name]
     connector.quantize_order_amount.side_effect = lambda trading_pair, amount: amount
+    connector.quantize_order_price.side_effect = lambda trading_pair, price: price
     return executor
 
 
@@ -287,3 +293,63 @@ def test_genuine_zero_fill_terminal_cancellation_completes_without_position_hold
     assert executor.status == RunnableStatus.TERMINATED
     assert executor.close_type != CloseType.POSITION_HOLD
     executor._strategy.sell.assert_not_called()
+
+
+def create_tp_order(executor, order_id, amount, price):
+    executor.process_order_created_event(None, None, SellOrderCreatedEvent(
+        timestamp=101.0,
+        type=OrderType.LIMIT,
+        trading_pair="ETH-USDT",
+        amount=amount,
+        price=price,
+        order_id=order_id,
+        creation_timestamp=101.0,
+        exchange_order_id=f"exchange-{order_id}",
+        position=PositionAction.CLOSE.value,
+    ))
+
+
+def test_second_late_entry_fill_renews_open_tiny_tp_once_at_final_average_cost():
+    executor = attach_tiny(make_executor())
+    executor._status = RunnableStatus.RUNNING
+    executor._strategy.sell.side_effect = ["tp-order", "tp-order-2"]
+    create_open_order(executor)
+
+    assert executor.finish_tiny_entry("tiny-1")
+    fill_entry(executor, "0.2", "80", "first-late-fill")
+    executor.control_barriers()
+    create_tp_order(executor, "tp-order", Decimal("0.2"), Decimal("80.080"))
+    assert executor._take_profit_limit_order.is_open
+
+    cancel_entry(executor)
+    fill_entry(executor, "0.3", "100", "second-late-fill")
+    fill_entry(executor, "0.3", "100", "second-late-fill")
+    executor.control_barriers()
+
+    final_average_cost = Decimal("46") / Decimal("0.5")
+    final_tp_price = final_average_cost * Decimal("1.001")
+    executor._strategy.cancel.assert_any_call(
+        connector_name="binance_paper_trade",
+        trading_pair="ETH-USDT",
+        order_id="tp-order",
+    )
+    assert executor._strategy.sell.call_count == 2
+    assert executor._take_profit_limit_order.order_id == "tp-order-2"
+
+    create_tp_order(executor, "tp-order-2", Decimal("0.5"), final_tp_price)
+    assert executor._take_profit_limit_order.is_open
+    assert executor._take_profit_limit_order.order.amount == Decimal("0.5")
+    assert executor._take_profit_limit_order.order.price == final_tp_price
+    assert executor.open_filled_amount == Decimal("0.5")
+    assert executor._tiny_filled_quote == Decimal("46")
+    assert executor.entry_price == final_average_cost
+
+    cancel_count = executor._strategy.cancel.call_count
+    sell_count = executor._strategy.sell.call_count
+    executor.control_barriers()
+    assert executor._strategy.cancel.call_count == cancel_count
+    assert executor._strategy.sell.call_count == sell_count
+    assert executor._take_profit_limit_order.order_id == "tp-order-2"
+    assert executor._close_order is None
+    for call in executor._strategy.sell.call_args_list:
+        assert call.args[3] == OrderType.LIMIT

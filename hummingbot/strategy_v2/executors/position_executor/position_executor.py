@@ -885,9 +885,18 @@ class PositionExecutor(ExecutorBase):
                     if is_within_activation_bounds:
                         self.place_take_profit_limit_order()
                 else:
-                    if self._take_profit_limit_order.is_open and not self._take_profit_limit_order.is_filled and \
-                            not is_within_activation_bounds:
-                        self.cancel_take_profit()
+                    if self._take_profit_limit_order.is_open and not self._take_profit_limit_order.is_filled:
+                        if self.config.tiny is not None and self._tiny_entry_finished:
+                            connector = self.connectors[self.config.connector_name]
+                            target_amount = connector.quantize_order_amount(
+                                trading_pair=self.config.trading_pair, amount=self.amount_to_close)
+                            target_price = connector.quantize_order_price(
+                                trading_pair=self.config.trading_pair, price=self.take_profit_price)
+                            order = self._take_profit_limit_order.order
+                            if order.amount != target_amount or order.price != target_price:
+                                self.renew_take_profit_order()
+                        elif not is_within_activation_bounds:
+                            self.cancel_take_profit()
             elif self.net_pnl_pct >= self.config.triple_barrier_config.take_profit:
                 self.place_close_order_and_cancel_open_orders(close_type=CloseType.TAKE_PROFIT)
 
