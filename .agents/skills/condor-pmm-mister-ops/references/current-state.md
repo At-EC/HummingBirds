@@ -71,13 +71,14 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- 2026-11-29 L1 Tiny 子做市设计已完成交互确认和书面自审，但尚未实现、测试或部署。默认 `tiny_enabled=false`；规格位置 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`。实现前仍需用户审核书面规格并制定实施计划。
+- 2026-11-29 L1 Tiny 子做市设计和书面规格均已确认，实施计划已完成并自审，但尚未实现、测试或部署。默认 `tiny_enabled=false`；规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。等待用户选择执行方式，实盘启用仍需单独授权。
 
 ## 常用入口
 
 - 部署与故障排查：根目录 `README.md`
 - 策略设计：`docs/superpowers/specs/2026-11-25-pmm-mister-loss-exit-design.md`
 - Tiny 设计：`docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`
+- Tiny 实施计划：`docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`
 - 保留订单重建：`scripts/condor_recreate.py`
 - 接管引导：`scripts/condor_bootstrap_recovery.py`
 - 只读恢复诊断：`scripts/condor_recovery_check.py`
