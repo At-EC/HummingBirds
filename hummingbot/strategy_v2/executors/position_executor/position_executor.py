@@ -232,6 +232,11 @@ class PositionExecutor(ExecutorBase):
                 and self._loss_exit.state in (LossExitState.ACTIVATING, LossExitState.ACTIVE)):
             filled_amount, _ = self._reconcile_loss_exit_fill_ledger()
             return max(self.open_filled_amount - filled_amount, Decimal("0"))
+        if self.config.tiny is not None:
+            filled_amount, _, _ = self._current_l1_exit_totals(
+                fill_events=self._tiny_exit_fill_events
+            )
+            return max(self.open_filled_amount - filled_amount, Decimal("0"))
         return self.open_filled_amount - self.close_filled_amount
 
     @property
@@ -1795,7 +1800,7 @@ class PositionExecutor(ExecutorBase):
             self.logger().debug(f"Ignoring late failure for completed loss exit order {event.order_id}")
             return
         message = event.error_message or ""
-        if OrderBudgetGuard.is_no_budget_error(message):
+        if self.config.tiny is None and OrderBudgetGuard.is_no_budget_error(message):
             OrderBudgetGuard.note_no_budget(
                 self.config.controller_id,
                 self._strategy.current_timestamp,
@@ -1820,7 +1825,16 @@ class PositionExecutor(ExecutorBase):
             self.logger().error(f"Close order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             self._current_retries += 1
         elif self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
-            self._failed_orders.append(self._take_profit_limit_order)
+            failed_tp = self._take_profit_limit_order
+            # A terminal failure carries a known FAILED state: reconcile it like a
+            # terminal cancellation before any merge receipt or replacement.
+            self._reconcile_merged_exit_order(failed_tp)
+            self._publish_tiny_merge_receipt(failed_tp)
+            place_pending_merge = (
+                self._pending_l1_merge is not None
+                and self._pending_l1_merge_order_id == event.order_id
+            )
+            self._failed_orders.append(failed_tp)
             self._take_profit_limit_order = None
             self.logger().error(f"Take profit order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             if self._loss_exit is not None and self._loss_exit.state in (
@@ -1828,6 +1842,10 @@ class PositionExecutor(ExecutorBase):
                 self._loss_exit.note_order_failure(self._strategy.current_timestamp)
                 self._loss_exit_last_error = "Exit order failed; retry after cooldown"
                 self._loss_exit_cancel_requested = False
+            if place_pending_merge:
+                self._place_pending_l1_merge()
+            elif self.config.tiny is not None and not self._tiny_merge_pending:
+                self._place_tiny_tp_renewal_after_cancel(event.order_id)
 
     def snapshot_recovery_state(self) -> Dict:
         from hummingbot.strategy_v2.executors.position_executor.recovery import ExecutorRuntimeRestorer

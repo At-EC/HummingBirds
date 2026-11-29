@@ -482,6 +482,23 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             for executor in entries
         )
 
+    def _tiny_merge_accepted_by_parent(self, executor) -> bool:
+        tiny = getattr(getattr(executor, "config", None), "tiny", None)
+        if tiny is None:
+            return False
+        parent = self._tiny_executor_by_id(tiny.parent_l1_executor_id)
+        if (parent is None or not _pmm_mister.standard_executor_info(parent)
+                or getattr(parent.config, "side", None) != tiny.side):
+            return False
+        info = executor.custom_info
+        parent_info = parent.custom_info
+        merge_id = info.get("tiny_merge_id")
+        lot = (parent_info.get("merged_exit_lots") or {}).get(executor.id)
+        return bool(
+            merge_id and merge_id in (parent_info.get("applied_tiny_merge_ids") or [])
+            and lot is not None and lot.get("cycle_id") == tiny.cycle_id
+        )
+
     def _tiny_parent_l1_executor(self, tiny_executor):
         tiny = getattr(getattr(tiny_executor, "config", None), "tiny", None)
         info = tiny_executor.custom_info
@@ -723,10 +740,8 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             coordinator.state = TinyState.DUAL_EXIT
             return actions
         if decision.prepare_merge:
-            view = next(
-                (item for item in tp_views if item.cycle_id == decision.merge_cycle_id), None
-            )
-            if view is None:
+            view = selected_tp
+            if view is None or view.cycle_id != decision.merge_cycle_id:
                 coordinator.state = TinyState.RECONCILE
                 return actions
             coordinator.cycle_id = view.cycle_id
@@ -1197,6 +1212,7 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             if (not executor.is_active or not executor.is_trading
                     or info.get("level_id") == "global_close"
                     or (not is_tiny and info.get("loss_exit_state") not in enabled_states)
+                    or (is_tiny and self._tiny_merge_accepted_by_parent(executor))
                     or executor.id in seen_executor_ids
                     or "remaining_position_amount" not in info):
                 continue
