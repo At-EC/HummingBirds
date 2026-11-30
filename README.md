@@ -366,6 +366,8 @@ python3 -m unittest discover -s tests -p 'test_condor_login.py' -v
 - 保留订单更新前必须通过全部 Paper 场景和只读订单检查。
 - 对账完成前不会创建新订单或激活亏损退出。
 
+`binance_paper_trade` 使用专用恢复适配器：从当前 Bot `data/bot/meta.json` 读取明确的 SQLite 路径，并与恢复 JSON 交叉核对订单状态和成交 ID。Paper 进程消失后，OPEN/PARTIALLY_FILLED 订单按 CANCELED 恢复；未成交入场可重新挂出，Tiny TP 只按剩余数量续挂。缺少 Created、出现额外成交、金额或状态不一致时进入 BLOCKED，不得改用目录扫描猜测数据库。
+
 ### 显式保留订单停止
 
 ```bash
@@ -436,7 +438,7 @@ Tiny 默认 `tiny_enabled: false`。关闭时不创建 Tiny Executor 或订单�
 | `tiny_buy_amount_quote` / `tiny_sell_amount_quote` | 必须大于 0；量化后的数量和名义金额必须满足 `min_order_amount_quote` 及交易规则，否则跳过 Tiny，不阻断普通 L1。 |
 | `tiny_take_profit` | 必须大于 0；Tiny TP 位于 L1 范围内时保留原订单。 |
 | `tiny_cooldown_time` | 必须大于或等于 0，单位为秒。 |
-| `tiny_order_type` | 仅允许 `LIMIT` 或 `LIMIT_MAKER`；LIMIT_MAKER 仍可能因价格或盘口约束无法挂单或成交。 |
+| `tiny_order_type` | 非 Paper 允许 `LIMIT` 或 `LIMIT_MAKER`；Paper 必须使用 `LIMIT`，因为 PaperTradeExchange 不支持 LIMIT_MAKER 订单簿生命周期。 |
 
 示例保持默认关闭，其 L1 spread 为 `0.0005`、Tiny spread 为 `0.001`，两者不满足启用条件。启用前必须显式调整并复核这组参数，不能只把 `tiny_enabled` 改为 `true`。
 
