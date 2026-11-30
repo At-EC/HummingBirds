@@ -6,7 +6,7 @@
 
 - 远程仓库：`https://github.com/At-EC/HummingBirds.git`
 - 当前功能分支：`feat/keep-open-orders-recovery`
-- 最近验证的策略修复提交：`4a9a6c3 fix: reject unsupported Paper LIMIT_MAKER orders`
+- 最近验证的策略修复提交：`7ee07da fix: make Paper recovery startup idempotent`
 - 近期恢复提交：`8d73efb`（TP 快照去重）、`26d24da`（完成退出释放锁）
 - Condor 状态发布提交：`12d05cd feat: publish recovery state to Condor`
 - Condor API 服务器本地提交：`2ee1a45 fix: surface blocked order recovery in bot status`（未宣称已推送其上游仓库）
@@ -71,13 +71,13 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- L1 Tiny 已完成八项实现任务、逐任务审查和全分支最终审查；随后修复 YAML 订单类型解析（`bc79ad6`）及 Paper 订单类型防护（`4a9a6c3`）。默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
-- 最终验证镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-4a9a6c3`，从 `4a9a6c3` 归档构建，显式全部测试文件 326 passed、6 条既有弃用警告。旧 `tiny-dev` 标签不得作为当前验证依据。
-- 真实 `binance_paper_trade` 已使用 Binance 公共 ZEC-USDT 行情验证：Tiny 成交、另一侧撤单终态、按实际成交创建 TP、TP 成交、60 秒冷却与新 L1 代次共同门控、下一轮 Tiny 重建，以及普通 L1 成交/TP。TP 开放期间不会重建 Tiny。
-- Paper 卡单的根因是 `LIMIT_MAKER` 不进入 Paper 模拟订单簿，而非 Tiny 终态变量本身。当前配置防护只拦截实际使用的 Paper LIMIT_MAKER；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
-- 2026-11-30 的优雅停止市价收尾属于旧进程 shutdown；不是恢复过程。恢复开关未设置时 Paper 为 DISABLED；设置后崩溃重启会因不支持 Paper 适配器而安全 BLOCK，新增订单为 0。Paper 完整恢复和自然 Tiny→L1 合并仍未验证，不能宣称 Paper 全部验收通过。
-- 隔离实例 `pmm-tiny-paper-v1`、`pmm-tiny-paper-v2` 最终均停止，日志与数据卷保留；临时诊断挂载和 MQTT 在新实例中已移除/禁用。
-- Tiny 规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，实施计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。PR #1 继续保持 Draft，工作区和功能分支保留；任何实盘启用都需要后续单独授权。
+- L1 Tiny 和 Paper 恢复已完成任务级及整体代码审查，最终结论 Ready to merge: Yes。最新代码提交 `7ee07da`；默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
+- 最终代码镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-recovery-7ee07da`，显式全部测试文件 364 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
+- 真实 `binance_paper_trade` 已验证 Tiny 成交、另一侧撤单终态、实际成交 TP、TP 成交、冷却与新 L1 代次门控、下一轮重建及普通 L1 成交/TP。
+- 新增 PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；异常成交、金额或状态冲突会 BLOCK。Paper Executor 增加 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。
+- `pmm-tiny-paper-v4` 在 05:55 UTC 和 05:56 UTC 连续两次 SIGKILL 恢复成功：保持原 Tiny cycle/Executor，每次仅续挂一个价格 761.7802、剩余数量 0.0131402 的 LIMIT SELL TP，无 MARKET、无 BLOCK、无额外 Tiny 入场对。
+- 截至本轮记录，真实自然 Tiny→L1 合并仍在观察；未触发前不能宣称合并验收通过。`pmm-tiny-paper-v1` 至 `v3` 已停止，`v4` 仅用于隔离观察；所有日志和数据卷保留。
+- 设计与计划新增 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 
 ## 常用入口
 

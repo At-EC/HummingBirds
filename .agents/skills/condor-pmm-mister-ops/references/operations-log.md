@@ -200,3 +200,13 @@
 - 验证：新防护严格先 RED 后 GREEN，独立复审最终 Ready to merge: Yes；从 `4a9a6c3` 归档构建镜像并显式运行全部测试文件，326 passed、6 条既有弃用警告。真实 Paper 在 03:04:10 UTC 出现 Tiny SELL 成交并创建 BUY TP，03:06:00 TP 成交，03:07:01 冷却结束且新 L1 代次到来后重建 Tiny 对，03:07:06 再次成交；开放 TP 期间不重建 Tiny。03:08:06 也观察到普通 L1 SELL 成交和 TP。优雅停止的市价收尾发生在旧进程 shutdown，不是恢复过程。打开恢复开关后模拟崩溃重启，日志明确 BLOCK 且新增订单为 0。
 - 提交与部署：镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-4a9a6c3` 仅用于隔离 Paper；`pmm-tiny-paper-v1` 和 `pmm-tiny-paper-v2` 最终均停止，日志和六个配置/数据/日志卷保留。实盘容器和配置未改。
 - 遗留问题：真实 Paper 尚未自然触发 Tiny→L1 合并；Paper 没有完整恢复适配器，只能验证安全 BLOCK，不能宣称恢复验收通过。PR 继续保持 Draft，不启用实盘 Tiny。
+
+
+## 2026-11-30：实现并验证 Paper 崩溃恢复适配器
+
+- 用户目标：补充 Paper 专用恢复适配器，重新执行崩溃恢复，并继续观察真实 Tiny→L1 合并；不启用实盘。
+- 实际改动：新增 PaperOrderRecoveryAdapter、当前 Bot SQLite/JSON 交叉核对、Paper 未成交入场重建、Tiny TP 剩余量续挂、READY 硬门控和幂等控制循环启动；补充设计、计划、README 和组合回归。
+- 新发现：Paper 恢复不仅需要适配器，还必须处理多 Executor 部分失败、aggregate/详细成交晚到、canonical 状态和 RunnableBase 只有 NOT_STARTED 才启动控制循环等边界。所有审查发现均已修复，当前/历史 TP 共用同一规范化逻辑。
+- 验证：任务级与整体审查最终 Ready to merge: Yes；最终代码镜像 `v2.17.0-tiny-paper-recovery-7ee07da` 显式全文件 364 passed。真实 Paper v4 连续两次 SIGKILL 均保持原 cycle/Executor，并分别续挂一个价格 761.7802、剩余数量 0.0131402 的 LIMIT SELL TP；无 MARKET、无 BLOCK、无额外 Tiny 入场对。
+- 提交与部署：代码提交至 `7ee07da`，说明文档至 `c4071d9`；功能分支已推送。仅运行隔离 Paper，实盘未改。
+- 遗留问题：真实自然 Tiny→L1 合并仍在独立观察中；合并结果另记，不以单元测试替代真实事件。
