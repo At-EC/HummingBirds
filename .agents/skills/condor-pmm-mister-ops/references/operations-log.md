@@ -330,3 +330,13 @@
 - 验证：容器 running，使用 ddc73db 镜像；当前启动周期 ERROR=0、recovery BLOCK=0。没有再次出现旧周期/新 cycle 校验错误。
 - 提交与部署：仅更新项目记忆和 PR 监控结果；无部署或重启。
 - 遗留问题：下一轮 Tiny 仍待新的完整 L1 入场条件；不能因长时间等待而强制使用旧成交价，也不宣称实盘新周期已成交。
+
+
+## 2026-11-30：修复 close-only 已完成 Tiny 的退休判定
+
+- 用户目标：继续处理周期修复后再次出现的相同 BLOCK，并完成部署验证。
+- 实际改动：退休判定允许 TP/close 中恰好一个非空且 FILLED；两个都有、都空或非 FILLED 均拒绝。使用 `fd36d94` 镜像保留订单重建实盘 Bot。
+- 新发现：12:50 UTC 同一错误复发，真实现场记录是 entry_finished/terminal、有实际成交、open/TP 为空、close_order FILLED。TP 已规范化到 close，而旧判定只接受 TP 字段。不能将这种完成记录误判为活跃。
+- 验证：真实现场结构通过完整 READY persist、Create、pre-Create 恢复及同 band 重试；独立审查无剩余问题，主会话全文件 398 passed。13:18 UTC 新实例启动，当前 ERROR=0、recovery BLOCK=0。
+- 提交与部署：代码提交 `fd36d94`；实盘镜像 `v2.17.0-tiny-cycle-handoff-fd36d94`。141 笔基线中 138 笔保留，1 笔预算远 TP 撤销、2 笔普通刷新、9 笔新增，无停止链路撤单。
+- 遗留问题：下一轮 Tiny 正在监控；只有实际新周期和后续成交出现后，才能确认现场修复生效。实盘自然合并未发生。
