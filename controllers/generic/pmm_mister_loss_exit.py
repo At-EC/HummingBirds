@@ -13,6 +13,7 @@ from controllers.generic.pmm_mister_tiny import TinyBand, TinyCoordinator, TinyS
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
 from hummingbot.strategy_v2.controllers.executor_recovery import (
     ExecutorRecoveryStore,
+    is_undispatched_merge_action_checkpoint,
     is_unstarted_merge_checkpoint,
 )
 from hummingbot.strategy_v2.controllers.loss_exit_recovery import LossExitRecoveryStore
@@ -1140,11 +1141,6 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             return
         import json
         tiny_state = self.snapshot_tiny_state() if self.config.tiny_enabled else None
-        comparable = json.dumps(
-            {"executors": executor_snapshots, "tiny_state": tiny_state}, sort_keys=True
-        )
-        if comparable == self._recovery_last_snapshots:
-            return
         payload = {
             "schema_version": 1,
             "controller_id": self.config.id,
@@ -1155,6 +1151,15 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         }
         if tiny_state is not None:
             payload["tiny_state"] = tiny_state
+        if is_undispatched_merge_action_checkpoint(payload):
+            # The in-memory latch suppresses duplicates, but it must not make the
+            # pre-side-effect disk checkpoint look dispatched after a restart.
+            tiny_state["merge_dispatch"]["action"] = None
+        comparable = json.dumps(
+            {"executors": executor_snapshots, "tiny_state": tiny_state}, sort_keys=True
+        )
+        if comparable == self._recovery_last_snapshots:
+            return
         try:
             self._recovery_coordinator.store.save(payload)
         except Exception as error:

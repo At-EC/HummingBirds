@@ -393,6 +393,51 @@ def is_unstarted_merge_checkpoint(payload: dict) -> bool:
     return parent.get("pending_l1_merge") is None and not parent.get("applied_tiny_merge_ids", [])
 
 
+def is_undispatched_merge_action_checkpoint(payload: dict) -> bool:
+    """Identify the persist window after Merge proposal but before parent side effects."""
+    tiny_state = payload.get("tiny_state")
+    if not isinstance(tiny_state, dict) or tiny_state.get("state") != "MERGE_CANCELLING":
+        return False
+    merge_id = tiny_state.get("merge_id")
+    source_id = tiny_state.get("merge_source_executor_id")
+    cycle_id = tiny_state.get("cycle_id")
+    dispatch = tiny_state.get("merge_dispatch", {})
+    if (not merge_id or not source_id or not cycle_id or not isinstance(dispatch, dict)
+            or dispatch.get("action") != merge_id
+            or dispatch.get("finalize") is not None or dispatch.get("restore") is not None):
+        return False
+    records = payload.get("executors")
+    if not isinstance(records, list):
+        return False
+    executors = {
+        record.get("executor_id"): record for record in records if isinstance(record, dict)
+    }
+    source = executors.get(source_id)
+    if source is None or not isinstance(source.get("executor_config"), dict):
+        return False
+    tiny_config = source["executor_config"].get("tiny")
+    runtime = source.get("tiny_runtime")
+    if (not isinstance(tiny_config, dict) or tiny_config.get("cycle_id") != cycle_id
+            or not isinstance(runtime, dict) or runtime.get("merge_id") != merge_id
+            or not runtime.get("merge_pending") or not runtime.get("merge_ready")
+            or not runtime.get("merge_reconciled")
+            or any(runtime.get(field) for field in (
+                "merge_completed", "merge_finalized", "merge_restored",
+                "reconciliation_required",
+            )) or source.get("tiny_merge_reconciliation_required")):
+        return False
+    parent = executors.get(tiny_config.get("parent_l1_executor_id"))
+    if parent is None or not isinstance(parent.get("executor_config"), dict):
+        return False
+    applied = parent.get("applied_tiny_merge_ids", [])
+    if (parent["executor_config"].get("tiny") is not None
+            or parent.get("tiny_merge_reconciliation_required")
+            or parent.get("pending_l1_merge") is not None
+            or not isinstance(applied, list)):
+        return False
+    return merge_id not in applied
+
+
 def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
     tiny_state = payload.get("tiny_state")
     if tiny_state is None or tiny_state.get("state") != "MERGE_CANCELLING":
