@@ -25,7 +25,7 @@
 - 恢复记录：容器内 `data/pmm_mister_loss_exit/runtime/pmm_mister_loss_exit_sample.json`
 - 实例数据宿主机目录：`/root/hummingbot-api/bots/instances/bot_20261126161333-20261126-161343/data`
 - 2026-11-30 11:29 UTC 实盘 Tiny 已出现首批真实成交：配置 true，每侧目标 20 USDT、spread 0.0012、TP 0.0028、冷却 60 秒、LIMIT。Tiny BUY 原数量 0.025 ZEC，实际部分成交 0.008 后撤单；实际 SELL TP 0.007 ZEC、价格 775.68，经 Binance 直查为 FILLED。Tiny SELL 入场未成交并结束。
-- 11:41 UTC 旧代码在新周期交接时误报 cycle BLOCK；`ddc73db` 已修复。12:25 UTC 已保留订单部署修复，当前启动周期无恢复错误，正在监控下一轮 Tiny。上一周期 c51cf8d5… 已完成为 TP_WAIT_REFRESH，不把目标金额当作全部成交或完整盈利结果。
+- 11:41 UTC 旧代码在新周期交接时误报 cycle BLOCK；`ddc73db` 已修复并于 12:25 UTC 保留订单部署。覆盖后续监控周期未再出现 ERROR 或恢复 BLOCK；截至 12:48 UTC 仍只有 1 个开放 BUY L1 报价，缺少完整条件，因此尚未形成新 Tiny 周期。上一周期 c51cf8d5… 保持 TP_WAIT_REFRESH，不把目标金额当作全部成交或完整盈利结果。
 - 修复部署的 160 笔基线中 157 笔保留：2 笔由预算不足远 TP 规则撤销，1 笔为普通非接管订单刷新；另有 8 笔新增，对照时共 165 笔开放订单。没有停止链路撤单。
 - 修复部署前恢复诊断 READY、0 差异、0 退出锁；此前的预算失败订单时序差异已消失。当前仍在监控下一轮，不能把部署完成直接称为新周期已验证。
 - `scripts/condor_recreate.py` 的健康检查会识别当前启动周期内的 Order/Executor recovery blocked，并忽略旧启动周期的历史错误。
