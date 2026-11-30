@@ -6,7 +6,7 @@
 
 - 远程仓库：`https://github.com/At-EC/HummingBirds.git`
 - 当前功能分支：`feat/keep-open-orders-recovery`
-- 最近验证的策略修复提交：`251052d fix: distinguish unstarted Tiny merge recovery`
+- 最近验证的策略修复提交：`d691344 test: verify controlled Paper Tiny merge`
 - 近期恢复提交：`8d73efb`（TP 快照去重）、`26d24da`（完成退出释放锁）
 - Condor 状态发布提交：`12d05cd feat: publish recovery state to Condor`
 - Condor API 服务器本地提交：`2ee1a45 fix: surface blocked order recovery in bot status`（未宣称已推送其上游仓库）
@@ -71,13 +71,13 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- L1 Tiny、Paper 恢复及合并时序已完成任务级和整体审查，最终 Ready to merge: Yes。最新代码提交 `251052d`；默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
-- 最终代码镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-merge-251052d`，显式全部测试文件 371 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
-- 真实 `binance_paper_trade` 已验证 Tiny 成交、另一侧撤单终态、实际成交 TP、TP 成交、冷却与新 L1 代次门控、下一轮重建及普通 L1 成交/TP。
-- PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；Paper Executor 具有 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。v4 连续两次 SIGKILL 均恢复原 cycle/Executor 并只续挂一个正确 LIMIT TP。
-- 更正此前观察结论：v5 实际触发过合并，但 Prepare 前快照校验误 BLOCK。现已修复前置校验、真正 pre-dispatch 回滚和 Prepare 后未 dispatch 窗口；validator 与 Controller 共用严格判定。
-- 修复后的 v8 完成 10 分钟 LIMIT 自然合并复验，未出现 applied merge，日志无 ERROR 或恢复阻断；真实合并验收仍未通过。MARKET 前置实验因多段成交数量精度不一致而安全 BLOCK，未用于验收。v1-v8 最终全部停止，所有 Paper 日志和数据卷保留。
-- 设计与计划新增 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
+- L1 Tiny、Paper 恢复、合并时序和真实连接器集成均完成任务级和整体审查，最终 Ready to merge: Yes。最新代码提交 `d691344`；默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
+- 最终镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-controlled-merge-d691344`，主会话显式全部测试文件复验 373 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
+- 公共行情 Paper 已验证 Tiny 成交、撤单终态、TP、冷却与重建；v4 连续两次 SIGKILL 均恢复原 cycle/Executor 并只续挂一个正确 LIMIT TP。
+- 新增 `tests/paper_controlled_merge_regression.py` 使用真实 PaperTradeExchange、CompositeOrderBook 和原生事件，全程 READY，完成 BUY 侧 Prepare/Merge/Finalize；父 TP 价格不变，数量、虚拟 lot 和非零费用守恒，无额外 Tiny 入场对。
+- 可控集成测试还发现 Merge 动作前 persist 将合法 latch 误判为父收据缺失；新增严格无副作用窗口，仅规范化磁盘 dispatch 副本，运行 latch 不变。独立审查确认父 TP 撤单或 replacement 后不会误命中。
+- 自然公共行情合并在 v8 的 10 分钟观察中仍未出现；这与可控真实连接器合并通过是不同证据，不宣称自然行情验收。v1-v8 最终全部停止，所有 Paper 日志和数据卷保留。
+- Paper 恢复设计与计划位于 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 
 ## 常用入口
 

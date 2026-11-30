@@ -240,3 +240,13 @@
 - 验证：观察文件保存于服务器 v8 目录；v1-v8 最终均为 Exited(0)，日志和数据卷保留，实盘容器未改且仍运行。
 - 提交与部署：仅更新项目记忆与 Draft PR；无部署。
 - 遗留问题：真实自然 Tiny→L1 合并未通过；后续如需继续，应制定新的针对性合法行情测试方案，而不是无限重复相同观察。
+
+
+## 2026-11-30：可控真实连接器完成 Tiny 合并集成验收
+
+- 用户目标：用可控行情驱动的连接器集成测试主动覆盖合并条件，不再依赖随机公共行情等待。
+- 实际改动：新增 `tests/paper_controlled_merge_regression.py`；真实 PaperTradeExchange、CompositeOrderBook、Controller、Orchestrator 和 PositionExecutor 完成 BUY 侧合并。修复 Merge 动作前 READY 持久化误报父收据缺失的问题。
+- 新发现：Merge 返回前写入运行 dispatch latch，而动作前 persist 时父 TP 尚未撤销，旧校验误报 `Tiny parent merge receipt is missing`。新增严格谓词仅在无副作用窗口规范化磁盘 action 副本；父 pending/applied 或任何冲突均不命中，运行 latch 不变。
+- 验证：真实 Connector 原生 Created/Filled/Completed/Cancelled，无手工 Executor 事件调用；父 L1 与 Tiny 实际成交、另一侧撤单、TP、Prepare/Merge/Finalize 全部通过。父 TP 价格不变，父+Tiny 剩余数量、虚拟 lot、entry quote 和非零费用守恒，源 Tiny COMPLETED，无额外 Tiny 入场。独立审查 Ready to merge: Yes；主会话从 d691344 归档构建镜像并全文件复验 373 passed。
+- 提交与部署：最终代码/测试提交 `d691344`；验证镜像 `v2.17.0-tiny-paper-controlled-merge-d691344`。未联网测试公共行情，未修改服务器 Bot 或实盘。
+- 遗留问题：新场景是确定性 BUY 侧整单 Paper 撮合，不覆盖 SELL 真实连接器镜像、部分成交、网络排队或本次新增 SIGKILL；自然公共行情合并仍未发生。PR 保持 Draft，不启用实盘。
