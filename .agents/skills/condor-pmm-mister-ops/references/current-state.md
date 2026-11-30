@@ -76,7 +76,7 @@
 - 真实 `binance_paper_trade` 已验证 Tiny 成交、另一侧撤单终态、实际成交 TP、TP 成交、冷却与新 L1 代次门控、下一轮重建及普通 L1 成交/TP。
 - 新增 PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；异常成交、金额或状态冲突会 BLOCK。Paper Executor 增加 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。
 - `pmm-tiny-paper-v4` 在 05:55 UTC 和 05:56 UTC 连续两次 SIGKILL 恢复成功：保持原 Tiny cycle/Executor，每次仅续挂一个价格 761.7802、剩余数量 0.0131402 的 LIMIT SELL TP，无 MARKET、无 BLOCK、无额外 Tiny 入场对。
-- 截至本轮记录，真实自然 Tiny→L1 合并仍在观察；未触发前不能宣称合并验收通过。`pmm-tiny-paper-v1` 至 `v3` 已停止，`v4` 仅用于隔离观察；所有日志和数据卷保留。
+- 真实自然 Tiny→L1 合并经过 10 分钟公共行情观察仍未触发，状态保持 TP_ACTIVE；合并验收未通过，不能以回归测试替代。`pmm-tiny-paper-v1` 至 `v4` 最终均已停止，所有日志和数据卷保留。
 - 设计与计划新增 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 
 ## 常用入口
