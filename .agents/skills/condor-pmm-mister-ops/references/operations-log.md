@@ -310,3 +310,13 @@
 - 验证：当前周期 c51cf8d5… 为 TP_WAIT_REFRESH，generation 3；冷却已结束，但只有 1 个开放 BUY L1 报价，尚未满足完整重建条件。当前启动周期无 ERROR、无恢复 BLOCK。首批真实成交和 TP 已有直接交易所证据。
 - 提交与部署：仅更新项目记忆和 PR 验证记录；无部署或重启。
 - 遗留问题：这是部分入场后按可下单数量完成 TP，不能宣称 20 USDT 全部成交或完整周期净利润。下一轮仍需等待完整 L1 条件；实盘合并和更多市场情形继续观察。
+
+
+## 2026-11-30：修复实盘 Tiny 新周期交接阻断
+
+- 用户目标：继续检查实盘 Tiny 运行，确认下一轮是否正常。
+- 实际改动：修复 ENTRY_ACTIVE 新周期与已退休旧 Tiny 记录的校验、pre-Create 崩溃重试，以及 merge_finalized 但仍有活跃 entry 的误判；使用 `ddc73db` 镜像保留订单重建实盘 Bot。
+- 新发现：11:41 UTC 出现 `Tiny runtime cycle and config/coordinator cycle differ`。原因是新 cycle 在 Create 前写入 Coordinator，而动作前快照仍是已退休旧周期记录。退休判定现在还强制 open entry 已终态，避免 finalized 掩盖活跃入场。
+- 验证：真实 READY 新周期 persist、pre-Create 重启重试、活跃旧 TP/entry 阻断和混合退休记录均通过；独立复审无剩余问题。主会话全文件 391 passed。部署前恢复 READY、0 差异、0 锁，当前新启动周期无恢复错误。
+- 提交与部署：核心修复 `9034ea0`，入场终态补强 `ddc73db`；实盘已切换至 `v2.17.0-tiny-cycle-handoff-ddc73db`，配置 Tiny=true 不变。160 笔基线中 157 笔保留，2 笔预算远 TP 撤销、1 笔普通刷新、8 笔新增，无停止链路撤单。
+- 遗留问题：下一轮 Tiny 正在监控，部署完成不等于新周期已验证；实盘自然合并仍未发生。
