@@ -491,6 +491,7 @@ class ExecutorRuntimeRestorer:
                 executor=executor,
             )
         tp_record = record.get("take_profit_order")
+        restored_tiny_tp = None
         if tp_record is not None:
             order_id = tp_record["client_order_id"]
             if order_id not in snapshots:
@@ -500,6 +501,8 @@ class ExecutorRuntimeRestorer:
                 tp_record, snapshot, executor.config.trading_pair,
                 executor.close_position_action, executor=executor,
             )
+            if executor.config.tiny is not None:
+                restored_tiny_tp = tracked
             if snapshot.status in ("OPEN", "PARTIALLY_FILLED"):
                 executor._take_profit_limit_order = tracked
             elif snapshot.status == "FILLED":
@@ -545,6 +548,36 @@ class ExecutorRuntimeRestorer:
             loss_record.get("reconciliation_required", False)
         )
         cls._restore_tiny_ledgers(executor, record)
+        if executor._is_paper_trade() and open_record is not None:
+            open_snapshot = snapshots[open_record["client_order_id"]]
+            if (open_snapshot.status == "CANCELED"
+                    and executor._open_order is not None
+                    and executor._open_order.executed_amount_base == 0):
+                executor._open_order = None
+
+        if executor._is_paper_trade() and executor.config.tiny is not None and tp_record is not None:
+            tp_snapshot = snapshots[tp_record["client_order_id"]]
+            if (tp_snapshot.status == "CANCELED" and executor._tiny_entry_finished
+                    and executor._tiny_filled_amount > 0 and not executor._tiny_merge_pending
+                    and not executor._tiny_merge_finalized
+                    and not executor._tiny_merge_reconciliation_required):
+                if restored_tiny_tp is None or restored_tiny_tp.order is None:
+                    raise RecoveryBlocked("Restored Tiny TP is unavailable")
+                previous_filled, _, _ = executor._current_l1_exit_totals(
+                    fill_events=executor._tiny_exit_fill_events
+                )
+                executor._failed_orders.append(restored_tiny_tp)
+                filled, _, _ = executor._current_l1_exit_totals(
+                    fill_events=executor._tiny_exit_fill_events
+                )
+                if filled - previous_filled != tp_snapshot.filled_amount:
+                    raise RecoveryBlocked("Tiny TP fill conservation failed")
+                executor._take_profit_limit_order = None
+                executor._close_order = None
+                executor.close_type = None
+                executor.close_timestamp = None
+                executor._status = RunnableStatus.RUNNING
+
         executor._recovery_resume_pending_l1_merge = False
         if executor._pending_l1_merge is not None:
             if tp_record is None:

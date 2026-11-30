@@ -1,8 +1,16 @@
+import json
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import MagicMock
 
+import pytest
+
+from controllers.generic import pmm_mister_loss_exit as controller_module
+from executor_recovery_store_regression import valid_payload
 from hummingbot.connector.exchange.paper_trade.paper_order_recovery import PaperOrderRecoveryAdapter
+from hummingbot.strategy_v2.controllers.executor_recovery import ExecutorRecoveryStore
+from order_budget_controller_regression import make_config
 
 
 def payload_with_order(status, filled_amount, trade_ids=None):
@@ -248,3 +256,85 @@ async def test_filled_order_with_partial_amount_blocks(tmp_path):
 
     with pytest.raises(ValueError, match="inconsistent"):
         await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+def paper_controller_with_store(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = make_config()
+    store = ExecutorRecoveryStore(config.id, tmp_path / "runtime")
+    payload = valid_payload()
+    payload["connector_name"] = config.connector_name
+    payload["trading_pair"] = config.trading_pair
+    for order, side in ((payload["executors"][0]["open_order"], "BUY"),
+                        (payload["executors"][0]["take_profit_order"], "SELL")):
+        order.update({
+            "exchange_order_id": None,
+            "side": side,
+            "order_type": "LIMIT",
+            "price": "100",
+            "filled_amount": "0",
+            "status": "OPEN",
+            "fill_checkpoint": {"trade_ids": []},
+        })
+    store.save(payload)
+    monkeypatch.setattr(
+        controller_module, "ExecutorRecoveryStore", lambda *args, **kwargs: store
+    )
+    controller = controller_module.PMMisterLossExit(
+        config, market_data_provider=MagicMock(), actions_queue=MagicMock()
+    )
+    controller.logger = MagicMock(return_value=MagicMock())
+    return controller, store
+
+
+def write_bot_meta(tmp_path, meta):
+    path = tmp_path / "data" / "bot" / "meta.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(meta), encoding="utf-8")
+
+
+def write_controller_paper_db(tmp_path):
+    path = tmp_path / "current.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE OrderStatus (order_id TEXT, status TEXT, timestamp REAL)")
+        connection.execute("CREATE TABLE TradeFill (order_id TEXT, exchange_trade_id TEXT)")
+        connection.executemany(
+            "INSERT INTO OrderStatus (order_id, status, timestamp) VALUES (?, ?, ?)",
+            [("open-1", "BuyOrderCreated", 1000), ("tp-1", "SellOrderCreated", 1001)],
+        )
+    return path
+
+
+def test_paper_controller_uses_current_bot_database(monkeypatch, tmp_path):
+    controller, store = paper_controller_with_store(tmp_path, monkeypatch)
+    db_path = write_controller_paper_db(tmp_path)
+    write_bot_meta(tmp_path, {"db_path": str(db_path)})
+
+    adapter = controller._recovery_coordinator.adapter_factory()
+
+    assert isinstance(adapter, PaperOrderRecoveryAdapter)
+    assert adapter.db_path == db_path
+    assert store.load()["connector_name"] == "binance_paper_trade"
+
+
+def test_paper_controller_does_not_guess_a_database(monkeypatch, tmp_path):
+    controller, _ = paper_controller_with_store(tmp_path, monkeypatch)
+    write_bot_meta(tmp_path, {})
+
+    with pytest.raises(ValueError, match="db_path"):
+        controller._recovery_coordinator.adapter_factory()
+
+
+async def test_paper_controller_blocks_recovery_when_database_metadata_is_missing(
+        monkeypatch, tmp_path):
+    controller, _ = paper_controller_with_store(tmp_path, monkeypatch)
+    write_bot_meta(tmp_path, {})
+    controller.recovery_state = "RECONCILING"
+
+    await controller._prepare_recovery_actions()
+
+    assert controller.recovery_state == "BLOCKED"
+    assert controller._recovery_actions == []
+    assert controller._recovery_pending == {}
+    error_message = controller.logger.return_value.error.call_args.args[0]
+    assert "db_path" in error_message

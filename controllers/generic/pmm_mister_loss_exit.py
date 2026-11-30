@@ -165,6 +165,21 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         )
 
         def adapter_factory():
+            if config.connector_name == "binance_paper_trade":
+                import json
+                from hummingbot.connector.exchange.paper_trade.paper_order_recovery import (
+                    PaperOrderRecoveryAdapter,
+                )
+                meta = json.loads(Path("data/bot/meta.json").read_text(encoding="utf-8"))
+                db_path = meta.get("db_path")
+                if not isinstance(db_path, str) or not db_path.strip():
+                    raise ValueError("Paper recovery db_path is required in data/bot/meta.json")
+                payload = store.load()
+                if payload is None:
+                    raise ValueError("Paper recovery store is empty")
+                adapter = PaperOrderRecoveryAdapter(payload, Path(db_path))
+                adapter.db_path = Path(db_path)
+                return adapter
             if config.connector_name != "binance":
                 raise ValueError(f"Unsupported recovery connector: {config.connector_name}")
             from hummingbot.connector.exchange.binance.binance_order_recovery import (

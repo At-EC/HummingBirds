@@ -3,6 +3,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+import pytest
+
 from controllers.generic.pmm_mister_tiny import TinyBand, TinyState
 from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
@@ -15,12 +17,17 @@ from hummingbot.core.event.events import (
     SellOrderCreatedEvent,
 )
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.controllers.executor_recovery import RecoveredOrderSnapshot
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.position_executor.data_types import (
     PositionExecutorConfig,
     TripleBarrierConfig,
 )
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
+from hummingbot.strategy_v2.executors.position_executor.recovery import (
+    ExecutorRuntimeRestorer,
+    RecoveryBlocked,
+)
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import (
     CreateExecutorAction,
@@ -31,7 +38,13 @@ from hummingbot.strategy_v2.models.executor_actions import (
 )
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import PerformanceReport
-from tiny_executor_regression import make_tiny_config, make_tiny_controller
+from order_budget_executor_regression import make_executor
+from tiny_executor_regression import (
+    create_open_order,
+    fill_entry,
+    make_tiny_config,
+    make_tiny_controller,
+)
 from tiny_recovery_regression import snapshots_for
 
 
@@ -509,3 +522,174 @@ def test_paper_disabled_tiny_preserves_l1_baseline_without_tiny_orders():
         assert scenario.order_requests[order_id]["amount"] == Decimal("0.8")
     assert len(scenario.order_requests) == 2
     assert not any(executor.config.tiny is not None for executor in scenario.executors)
+
+
+def recovered_snapshot_with_status(snapshot, status):
+    return RecoveredOrderSnapshot(**{**snapshot.__dict__, "status": status})
+
+
+def paper_restore_case(open_status="OPEN", open_filled="0", tiny=False,
+                       entry_net_filled="1", tp_status="OPEN", tp_filled="0"):
+    if tiny:
+        scenario = PaperTinyScenario(tiny_side=TradeType.BUY)
+        original = scenario.tiny[TradeType.BUY]
+        scenario.fill(original, "open", amount=entry_net_filled, trade_id="recovery-entry")
+        scenario.finish_entries()
+        if Decimal(tp_filled) > 0:
+            scenario.fill(original, "tp", amount=tp_filled, trade_id="recovery-tp-fill")
+    else:
+        original = make_executor()
+        create_open_order(original)
+        if Decimal(open_filled) > 0:
+            fill_entry(original, open_filled, "100", "recovery-entry")
+
+    record = original.snapshot_recovery_state()
+    snapshots = snapshots_for(record)
+    if not tiny:
+        order_id = record["open_order"]["client_order_id"]
+        snapshots[order_id] = recovered_snapshot_with_status(snapshots[order_id], open_status)
+    else:
+        order_id = record["take_profit_order"]["client_order_id"]
+        snapshots[order_id] = recovered_snapshot_with_status(snapshots[order_id], tp_status)
+
+    restored = make_executor(id=original.config.id)
+    restored.config = original.config
+    restored._sleep = AsyncMock()
+    connector = restored.connectors[restored.config.connector_name]
+    connector.quantize_order_amount.side_effect = lambda trading_pair, amount: amount
+    connector.quantize_order_price.side_effect = lambda trading_pair, price: price
+    connector.get_price_by_type.return_value = Decimal("100")
+    restored._strategy.sell.return_value = "renewed-tp"
+    return restored, record, snapshots
+
+
+def test_paper_cancelled_unfilled_entry_can_be_recreated():
+    executor, record, snapshots = paper_restore_case(open_status="CANCELED", open_filled="0")
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+    assert executor._open_order is None
+    executor._strategy.buy.assert_not_called()
+    executor.control_open_order()
+    assert executor._open_order is not None
+    executor._strategy.buy.assert_called_once()
+
+
+def test_paper_cancelled_partial_entry_is_not_recreated():
+    executor, record, snapshots = paper_restore_case(open_status="CANCELED", open_filled="0.4")
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+    executor.control_open_order()
+
+    assert executor._open_order is not None
+    assert executor._open_order.executed_amount_base == Decimal("0.4")
+    executor._strategy.buy.assert_not_called()
+
+
+def test_paper_cancelled_tiny_tp_renews_only_remaining_amount():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="CANCELED", tp_filled="0.25"
+    )
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+    assert executor._take_profit_limit_order is None
+    assert executor._failed_orders[-1].executed_amount_base == Decimal("0.25")
+    assert executor._failed_orders[-1].order.order_fills["recovery-tp-fill"].fill_base_amount == Decimal("0.25")
+    assert executor.amount_to_close == Decimal("0.75")
+    assert executor.status == RunnableStatus.RUNNING
+    executor._strategy.sell.assert_not_called()
+
+    executor.control_take_profit()
+
+    tracked = executor._take_profit_limit_order
+    assert tracked is not None
+    sell_call = executor._strategy.sell.call_args
+    request = dict(zip(
+        ("connector_name", "trading_pair", "amount", "order_type", "price", "position_action"),
+        sell_call.args,
+    ), **sell_call.kwargs)
+    assert request["amount"] == Decimal("0.75")
+    executor.process_order_created_event(None, executor.connectors[executor.config.connector_name],
+                                         SellOrderCreatedEvent(
+        timestamp=100.0,
+        type=request["order_type"],
+        trading_pair=executor.config.trading_pair,
+        amount=request["amount"],
+        price=request["price"],
+        order_id=tracked.order_id,
+        creation_timestamp=100.0,
+        exchange_order_id="exchange-renewed-tp",
+        position=PositionAction.CLOSE.value,
+    ))
+    assert tracked.order.amount == Decimal("0.75")
+    executor._strategy.sell.assert_called_once()
+
+
+def test_paper_cancelled_tiny_tp_rejects_broken_fill_conservation():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="CANCELED", tp_filled="0.25"
+    )
+    record["take_profit_order"]["aggregate_baseline"] = {
+        "filled_base": "0.1",
+        "filled_quote": "10",
+        "fees_quote": "0",
+        "trade_ids": [],
+    }
+
+    with pytest.raises(RecoveryBlocked, match="conservation"):
+        ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+
+@pytest.mark.parametrize("guard", ["merge_pending", "reconciliation_required"])
+def test_paper_cancelled_tiny_tp_does_not_renew_when_merge_guarded(guard):
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="CANCELED", tp_filled="0.25"
+    )
+    if guard == "merge_pending":
+        record["tiny_runtime"].update({
+            "merge_pending": True,
+            "merge_id": "merge-1",
+            "merge_order_id": record["take_profit_order"]["client_order_id"],
+        })
+    else:
+        record["tiny_runtime"]["reconciliation_required"] = True
+        record["tiny_merge_reconciliation_required"] = True
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+    executor.control_barriers()
+
+    assert executor._take_profit_limit_order is None
+    assert executor._failed_orders == []
+    executor._strategy.sell.assert_not_called()
+
+
+def test_paper_filled_tiny_tp_does_not_enter_cancelled_renewal():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="FILLED", tp_filled="1"
+    )
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+    assert executor._take_profit_limit_order is None
+    assert executor._close_order.executed_amount_base == Decimal("1")
+    assert executor.close_type == CloseType.TAKE_PROFIT
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    assert executor._failed_orders == []
+    executor._strategy.sell.assert_not_called()
+
+
+def test_real_binance_cancelled_tiny_tp_remains_position_hold():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="CANCELED", tp_filled="0.25"
+    )
+    executor.config = executor.config.model_copy(update={"connector_name": "binance"})
+    record["executor_config"]["connector_name"] = "binance"
+
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+
+    assert executor._take_profit_limit_order is None
+    assert executor.close_type == CloseType.POSITION_HOLD
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    assert executor._failed_orders == []
+    executor._strategy.sell.assert_not_called()
