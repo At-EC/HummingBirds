@@ -74,6 +74,11 @@ class PMMisterLossExitConfig(_pmm_mister.PMMisterConfig):
     tiny_cooldown_time: int = Field(default=300, ge=0)
     tiny_order_type: OrderType = Field(default=OrderType.LIMIT_MAKER)
 
+    @field_validator("tiny_order_type", mode="before")
+    @classmethod
+    def parse_tiny_order_type(cls, value):
+        return _pmm_mister.parse_enum_value(OrderType, value, "tiny_order_type")
+
     @field_validator("loss_exit_trigger_pct", mode="before")
     @classmethod
     def parse_optional_trigger(cls, value):

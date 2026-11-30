@@ -66,3 +66,33 @@ def test_tiny_execution_metadata_is_frozen_and_optional():
         tiny=tiny,
     )
     assert executor_with_tiny.tiny == tiny
+
+
+def test_tiny_order_type_parses_actual_yaml_limit_maker():
+    from pathlib import Path
+
+    import yaml
+    from controllers.generic.pmm_mister_loss_exit import PMMisterLossExitConfig
+
+    path = Path("controllers/generic/pmm_mister_loss_exit.example.yml")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert data["tiny_order_type"] == "LIMIT_MAKER"
+
+    config = PMMisterLossExitConfig(**data)
+
+    assert config.tiny_order_type == OrderType.LIMIT_MAKER
+
+
+def test_tiny_order_type_parses_string_limit():
+    assert make_config(tiny_order_type="LIMIT").tiny_order_type == OrderType.LIMIT
+
+
+@pytest.mark.parametrize("value", ["MARKET", "NOT_AN_ORDER"])
+def test_tiny_order_type_rejects_invalid_values(value):
+    with pytest.raises(ValidationError):
+        make_config(
+            tiny_enabled=True,
+            buy_spreads=[0.0028], sell_spreads=[0.0028],
+            tiny_buy_spread="0.001", tiny_sell_spread="0.001",
+            tiny_order_type=value,
+        )
