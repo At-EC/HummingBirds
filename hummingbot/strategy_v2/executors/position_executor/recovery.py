@@ -641,3 +641,6 @@ class ExecutorRuntimeRestorer:
                 executor._status = RunnableStatus.RUNNING
                 executor._close_order = None
                 executor._recovery_resume_pending_l1_merge = True
+        if (executor._is_paper_trade()
+                and executor.status in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)):
+            executor._paper_recovery_resume_status = executor.status

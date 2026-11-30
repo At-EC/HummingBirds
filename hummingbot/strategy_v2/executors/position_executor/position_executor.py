@@ -120,6 +120,7 @@ class PositionExecutor(ExecutorBase):
         self._pending_l1_merge_order_id: Optional[str] = None
         self._pending_l1_merge_cost_quote = Decimal("0")
         self._recovery_resume_pending_l1_merge = False
+        self._paper_recovery_resume_status: Optional[RunnableStatus] = None
         self._merged_exit_fill_ids = set()
         self._merged_exit_order_fees: Dict[str, Decimal] = {}
         self._tiny_merge_rejected = False
@@ -709,6 +710,11 @@ class PositionExecutor(ExecutorBase):
         else:
             self.place_close_order_and_cancel_open_orders(close_type=self.close_type)
 
+    def start(self):
+        if self._is_paper_trade() and self._paper_recovery_resume_status is not None:
+            self._status = RunnableStatus.NOT_STARTED
+        super().start()
+
     async def on_start(self):
         """
         This method is responsible for starting the executor and validating if the position is expired. The base method
@@ -717,6 +723,9 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         await super().on_start()
+        if self._is_paper_trade() and self._paper_recovery_resume_status is not None:
+            self._status = self._paper_recovery_resume_status
+            self._paper_recovery_resume_status = None
         if self.is_expired:
             self.close_type = CloseType.EXPIRED
             self.stop()

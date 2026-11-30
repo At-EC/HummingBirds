@@ -747,3 +747,54 @@ def test_paper_started_executor_stays_blocked_until_all_recoveries_succeed():
     scenario.strategy.buy.assert_called_once()
     scenario.strategy.sell.assert_not_called()
     assert started._open_order is not None
+
+
+async def run_real_start_for_one_tick(executor):
+    executor._strategy.controllers = {
+        executor.config.controller_id: SimpleNamespace(recovery_state="READY")
+    }
+    executor.validate_sufficient_balance = AsyncMock()
+    scheduled = []
+    with patch("hummingbot.strategy_v2.runnable_base.safe_ensure_future",
+               side_effect=scheduled.append):
+        executor.start()
+
+    assert len(scheduled) == 1
+
+    async def stop_after_tick(_):
+        executor.terminated.set()
+
+    with patch("hummingbot.strategy_v2.executors.executor_base.asyncio.sleep",
+               side_effect=stop_after_tick):
+        await scheduled[0]
+
+
+def test_paper_recovered_running_tp_start_schedules_control_loop():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="CANCELED", tp_filled="0.25"
+    )
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+    assert executor.status == RunnableStatus.RUNNING
+
+    asyncio.run(run_real_start_for_one_tick(executor))
+
+    assert executor.status == RunnableStatus.RUNNING
+    assert executor._paper_recovery_resume_status is None
+    executor._strategy.sell.assert_called_once()
+    assert executor._strategy.sell.call_args.args[2] == Decimal("0.75")
+
+
+def test_paper_recovered_shutting_down_tp_start_runs_shutdown():
+    executor, record, snapshots = paper_restore_case(
+        tiny=True, entry_net_filled="1", tp_status="FILLED", tp_filled="1"
+    )
+    ExecutorRuntimeRestorer.restore(executor, record, snapshots)
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+
+    asyncio.run(run_real_start_for_one_tick(executor))
+
+    assert executor.status == RunnableStatus.TERMINATED
+    assert executor.close_type == CloseType.TAKE_PROFIT
+    assert executor._paper_recovery_resume_status is None
+    executor._strategy.sell.assert_not_called()
+    executor._strategy.buy.assert_not_called()
