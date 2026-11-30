@@ -13,6 +13,7 @@ COPY controllers/generic/pmm_mister_tiny.py controllers/generic/pmm_mister_tiny.
 COPY controllers/generic/pmm_mister_loss_exit.example.yml controllers/generic/pmm_mister_loss_exit.example.yml
 COPY hummingbot/data_feed/market_data_provider.py hummingbot/data_feed/market_data_provider.py
 COPY hummingbot/connector/exchange/binance/binance_order_recovery.py hummingbot/connector/exchange/binance/binance_order_recovery.py
+COPY hummingbot/connector/exchange/paper_trade/paper_order_recovery.py hummingbot/connector/exchange/paper_trade/paper_order_recovery.py
 COPY hummingbot/cli/engine.py hummingbot/cli/engine.py
 COPY hummingbot/cli/commands/stop.py hummingbot/cli/commands/stop.py
 COPY hummingbot/client/command/stop_command.py hummingbot/client/command/stop_command.py
@@ -41,6 +42,7 @@ RUN /opt/conda/envs/hummingbot/bin/python -m py_compile \
     controllers/generic/pmm_mister_tiny.py \
     hummingbot/data_feed/market_data_provider.py \
     hummingbot/connector/exchange/binance/binance_order_recovery.py \
+    hummingbot/connector/exchange/paper_trade/paper_order_recovery.py \
     hummingbot/cli/engine.py \
     hummingbot/cli/commands/stop.py \
     hummingbot/client/command/stop_command.py \
