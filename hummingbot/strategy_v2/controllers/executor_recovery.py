@@ -510,8 +510,12 @@ def is_retired_tiny_executor(record: dict) -> bool:
             or runtime.get("merge_pending") or runtime.get("merge_ready")
             or runtime.get("merge_restored")):
         return False
-    # A finalized merge proves the source retired even if its historical entry
-    # remained partially filled; no unfinished exit order is ever acceptable.
+    # A finalized merge may retain partial-fill history with entry_terminal=False,
+    # but an open entry still present in the snapshot must have a terminal status.
+    open_order = record.get("open_order")
+    if (open_order is not None
+            and open_order.get("status") not in {"FILLED", "CANCELED", "FAILED"}):
+        return False
     exit_orders = [record.get("take_profit_order"), record.get("close_order")]
     exit_orders.extend(record.get("loss_exit_orders", []))
     if any(
@@ -523,10 +527,6 @@ def is_retired_tiny_executor(record: dict) -> bool:
         return True
     if (not runtime.get("entry_finished") or not runtime.get("entry_terminal")
             or runtime.get("merge_completed")):
-        return False
-    open_order = record.get("open_order")
-    if (open_order is not None
-            and open_order.get("status") not in {"FILLED", "CANCELED", "FAILED"}):
         return False
     filled = _decimal(runtime.get("filled_amount", 0), "Tiny filled amount")
     current_orders = [record.get(field) for field in ("open_order", "take_profit_order", "close_order")]

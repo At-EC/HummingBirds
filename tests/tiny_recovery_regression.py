@@ -789,10 +789,28 @@ def mark_payload_as_new_entry_cycle(payload, new_cycle="new-cycle"):
 def test_new_entry_cycle_allows_finalized_old_merge_record():
     payload, source, target = merge_recovery_payload()
     assert source.finalize_tiny_merge("tiny-1", "merge-1", target)
-    payload["executors"][0] = namespace_order_ids(source.snapshot_recovery_state(), "source")
+    record = namespace_order_ids(source.snapshot_recovery_state(), "source")
+    # Preserve real partial-fill history without carrying an active open entry.
+    assert record["tiny_runtime"]["filled_amount"] == "0.6"
+    assert record["tiny_runtime"]["entry_terminal"] is False
+    record["open_order"] = None
+    payload["executors"][0] = record
     mark_payload_as_new_entry_cycle(payload)
 
     validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("open_status", ["OPEN", "PARTIALLY_FILLED"])
+def test_finalized_old_merge_with_open_entry_blocks_new_cycle(open_status):
+    payload, source, target = merge_recovery_payload()
+    assert source.finalize_tiny_merge("tiny-1", "merge-1", target)
+    record = namespace_order_ids(source.snapshot_recovery_state(), "source")
+    record["open_order"]["status"] = open_status
+    payload["executors"][0] = record
+    mark_payload_as_new_entry_cycle(payload)
+
+    with pytest.raises(ValueError, match="cycle"):
+        validate_recovery_payload(payload)
 
 
 @pytest.mark.parametrize("unfinished", [
