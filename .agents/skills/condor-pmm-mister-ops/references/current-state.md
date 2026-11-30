@@ -25,9 +25,9 @@
 - 恢复记录：容器内 `data/pmm_mister_loss_exit/runtime/pmm_mister_loss_exit_sample.json`
 - 实例数据宿主机目录：`/root/hummingbot-api/bots/instances/bot_20261126161333-20261126-161343/data`
 - 2026-11-30 11:29 UTC 实盘 Tiny 已出现首批真实成交：配置 true，每侧目标 20 USDT、spread 0.0012、TP 0.0028、冷却 60 秒、LIMIT。Tiny BUY 原数量 0.025 ZEC，实际部分成交 0.008 后撤单；实际 SELL TP 0.007 ZEC、价格 775.68，经 Binance 直查为 FILLED。Tiny SELL 入场未成交并结束。
-- 12:50 UTC 同一条 cycle BLOCK 复发，原因是完成 TP 已规范化到 close_order，而退休判定只接受 TP 字段。`fd36d94` 允许 TP/close 中恰好一个 FILLED 退出记录；13:18 UTC 已保留订单部署，当前启动无错误，正在监控下一轮。上一周期 c51cf8d5… 保持 TP_WAIT_REFRESH，不宣称新周期已验证。
+- 12:50 UTC 的 close-only 退休问题已由 `fd36d94` 修复并部署。13:36 UTC 实盘发生真实合并：原父 TP 0.132 ZEC、价格 774.05 撤销，Tiny TP 0.007 ZEC、价格 775.68 撤销，新合并 TP 0.139 ZEC、价格仍为 774.05 且 OPEN。源 Tiny merge_finalized=true，父已应用同一 merge ID；当前无 ERROR/恢复 BLOCK。协调器磁盘状态仍待从 MERGE_CANCELLING 刷新到 MERGED，需与实际订单完成区分。
 - close-only 修复部署的 141 笔基线中 138 笔保留：1 笔预算远 TP 撤销、2 笔普通非接管刷新；另有 9 笔新增，对照时共 147 笔开放订单。没有停止链路撤单。
-- 本次修复部署前恢复诊断 READY、0 差异、0 退出锁；当前监控下一轮，不将部署完成直接称为新周期已验证。
+- 本次修复部署前恢复诊断 READY、0 差异、0 退出锁；实盘合并已有直接交易所证据。后续观察协调器落盘状态、新周期冷却与下一轮 Tiny，不把部署完成直接称为所有生命周期均已验证。
 - `scripts/condor_recreate.py` 的健康检查会识别当前启动周期内的 Order/Executor recovery blocked，并忽略旧启动周期的历史错误。
 
 ## 2026-11-28 恢复与 Condor 状态修复
