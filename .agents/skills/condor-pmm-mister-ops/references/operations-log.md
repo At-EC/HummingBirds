@@ -250,3 +250,13 @@
 - 验证：真实 Connector 原生 Created/Filled/Completed/Cancelled，无手工 Executor 事件调用；父 L1 与 Tiny 实际成交、另一侧撤单、TP、Prepare/Merge/Finalize 全部通过。父 TP 价格不变，父+Tiny 剩余数量、虚拟 lot、entry quote 和非零费用守恒，源 Tiny COMPLETED，无额外 Tiny 入场。独立审查 Ready to merge: Yes；主会话从 d691344 归档构建镜像并全文件复验 373 passed。
 - 提交与部署：最终代码/测试提交 `d691344`；验证镜像 `v2.17.0-tiny-paper-controlled-merge-d691344`。未联网测试公共行情，未修改服务器 Bot 或实盘。
 - 遗留问题：新场景是确定性 BUY 侧整单 Paper 撮合，不覆盖 SELL 真实连接器镜像、部分成交、网络排队或本次新增 SIGKILL；自然公共行情合并仍未发生。PR 保持 Draft，不启用实盘。
+
+
+## 2026-11-30：双向真实连接器合并覆盖并保留订单部署
+
+- 用户目标：补 SELL 侧真实连接器合并测试，若没问题则直接部署服务器。
+- 实际改动：新增 SELL 侧真实 PaperTradeExchange 合并场景；修复旧 quickstart 容器保留订单停止回退。部署实盘镜像 `v2.17.0-tiny-paper-controlled-merge-0755aac`，保持 Tiny 关闭。
+- 新发现：旧 quickstart 没有新 CLI bot 元数据，首次 `hbot stop --keep-open-orders` 返回 code 2，原脚本 SIGUSR2 回退无效且未删除容器。`0755aac` 仅在接管完成后的 code2 分支使用 SIGKILL，持续 Running 会报错且不会继续 rm/run。
+- 验证：SELL 独立成交、另一侧撤单、BUY TP、越界 Prepare/Merge/Finalize、价格/数量/lot/费用守恒均通过；独立审查无剩余问题。主会话最终全文件 375 passed。实盘恢复 READY、0 差异、0 锁，170 笔基线中 169 笔保留，1 笔按既有预算远 TP 规则撤销，1 笔新增；当前 170 笔开放订单，Tiny=false。
+- 提交与部署：SELL 测试 `41bf2da`，旧容器停止修复 `0755aac`；实盘容器已切换到该镜像并正常运行，配置未改。
+- 遗留问题：可控双向 Paper 合并不覆盖真实部分成交、网络排队或本次新增 SIGKILL 对账；自然公共行情合并仍未发生。首次 5 秒健康检查可能早于日志就绪，需要看后续实际启动证据。
