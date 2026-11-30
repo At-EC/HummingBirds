@@ -240,6 +240,12 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             return
         coordinator.restore(data)
         dispatch = data.get("merge_dispatch", {})
+        if (coordinator.state == TinyState.MERGE_CANCELLING
+                and all(dispatch.get(field) is None for field in ("action", "finalize", "restore"))):
+            # No dispatch means no merge side effects; re-evaluate the recovered TP on the current band.
+            coordinator.state = TinyState.TP_ACTIVE
+            coordinator.merge_id = None
+            coordinator.merge_source_executor_id = None
         self._tiny_merge_action_sent = dispatch.get("action")
         self._tiny_merge_finalize_sent = dispatch.get("finalize")
         self._tiny_merge_restore_sent = dispatch.get("restore")

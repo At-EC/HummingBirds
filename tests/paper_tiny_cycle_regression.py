@@ -912,3 +912,95 @@ def test_ready_prepare_merge_persists_pre_dispatch_checkpoint_before_action(tmp_
     )
     assert saved_source["tiny_runtime"]["merge_id"] is None
     assert saved_source["tiny_runtime"]["merge_pending"] is False
+
+
+def test_pre_dispatch_restart_renews_tp_and_restarts_exact_merge(tmp_path):
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY, tiny_tp_outside_l1=True)
+    controller = scenario.controller
+    controller.recovery_state = "READY"
+    del controller.persist_recovery_snapshots
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "runtime")
+    controller._recovery_coordinator = SimpleNamespace(store=store)
+    controller._recovery_last_snapshots = None
+    scenario.fill_parent_and_place_tp()
+    original_source = scenario.tiny[TradeType.BUY]
+    scenario.fill(original_source, "open", amount="0.04", trade_id="pre-dispatch-restart-entry")
+    scenario.finish_entries()
+    original_prepare = scenario.step(scenario.now + 1)
+    assert len(original_prepare) == 1 and isinstance(original_prepare[0], PrepareTinyMergeAction)
+    old_merge_id = original_prepare[0].merge_id
+    controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    saved = store.load()
+
+    restarted = PaperTinyScenario(
+        tiny_side=TradeType.BUY, tiny_tp_outside_l1=True, bootstrap=False
+    )
+    restarted.order_sequence = 1000
+    restarted.band = scenario.band
+    restarted.controller.restore_tiny_state(saved["tiny_state"])
+    records = {
+        record["executor_id"]: record
+        for record in saved["executors"]
+        if record["executor_id"] in {original_source.config.id, scenario.l1[TradeType.BUY].config.id}
+    }
+    pending = {}
+    for executor_id, record in records.items():
+        snapshots = snapshots_for(record)
+        if executor_id == original_source.config.id:
+            tp_id = record["take_profit_order"]["client_order_id"]
+            snapshots[tp_id] = recovered_snapshot_with_status(snapshots[tp_id], "CANCELED")
+        pending[executor_id] = {"record": record, "snapshots": snapshots}
+    restarted.controller.recovery_state = "RESTORING"
+    restarted.controller._recovery_pending = pending
+    restarted.execute([
+        CreateExecutorAction(
+            controller_id="bot-a",
+            executor_config=PositionExecutorConfig(**record["executor_config"]),
+        )
+        for record in records.values()
+    ])
+
+    assert restarted.controller.recovery_state == "READY"
+    source = next(e for e in restarted.executors if e.config.id == original_source.config.id)
+    parent = next(e for e in restarted.executors if e.config.id == scenario.l1[TradeType.BUY].config.id)
+    old_tp_id = records[source.config.id]["take_profit_order"]["client_order_id"]
+    asyncio.run(source.control_task())
+    renewed_tp_id = restarted.acknowledge(source, "tp")
+    assert renewed_tp_id != old_tp_id
+    assert source.amount_to_close == Decimal("0.04")
+
+    prepare = restarted.step(restarted.now + 1)
+
+    assert restarted.controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+    assert restarted.controller._tiny_coordinator.state != TinyState.RECONCILE
+    assert len(prepare) == 1 and isinstance(prepare[0], PrepareTinyMergeAction)
+    assert prepare[0].merge_id != old_merge_id
+    assert prepare[0].cycle_id == original_prepare[0].cycle_id
+    assert not any(isinstance(action, CreateExecutorAction) for action in prepare)
+    assert len(restarted.executors) == 2
+
+    restarted.execute(prepare)
+    assert source._tiny_merge_pending
+    restarted.cancel(source, "tp")
+    assert source._tiny_merge_ready
+    merge = restarted.step(restarted.now + 1)
+    assert len(merge) == 1 and isinstance(merge[0], MergeTinyPositionAction)
+    restarted.execute(merge)
+    restarted.cancel(parent, "tp")
+    restarted.acknowledge(parent, "tp")
+    finalize = restarted.step(restarted.now + 1)
+    assert len(finalize) == 1 and isinstance(finalize[0], FinalizeTinyMergeAction)
+    restarted.execute(finalize)
+    assert restarted.step(restarted.now + 1) == []
+
+    new_merge_id = prepare[0].merge_id
+    assert source.status == RunnableStatus.TERMINATED
+    assert source.close_type == CloseType.COMPLETED
+    assert parent.amount_to_close == Decimal("0.84")
+    assert parent.merged_exit_lots[parent.config.id].remaining_amount == Decimal("0.8")
+    assert parent.merged_exit_lots[source.config.id].remaining_amount == Decimal("0.04")
+    assert new_merge_id in parent._applied_tiny_merge_ids
+    assert old_merge_id not in parent._applied_tiny_merge_ids
+    assert old_merge_id not in restarted.controller._tiny_coordinator.applied_merge_ids
