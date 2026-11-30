@@ -11,7 +11,10 @@ from pydantic import Field, field_validator, model_validator
 from controllers.generic import pmm_mister as _pmm_mister
 from controllers.generic.pmm_mister_tiny import TinyBand, TinyCoordinator, TinyState, TinyTpView
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
-from hummingbot.strategy_v2.controllers.executor_recovery import ExecutorRecoveryStore
+from hummingbot.strategy_v2.controllers.executor_recovery import (
+    ExecutorRecoveryStore,
+    is_unstarted_merge_checkpoint,
+)
 from hummingbot.strategy_v2.controllers.loss_exit_recovery import LossExitRecoveryStore
 from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
 from hummingbot.strategy_v2.controllers.recovery_coordinator import RecoveryCoordinator
@@ -234,15 +237,15 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             },
         }
 
-    def restore_tiny_state(self, data: Optional[dict]) -> None:
+    def restore_tiny_state(self, data: Optional[dict], executor_records=None) -> None:
         coordinator = self._ensure_tiny_state()
         if data is None:
             return
         coordinator.restore(data)
         dispatch = data.get("merge_dispatch", {})
-        if (coordinator.state == TinyState.MERGE_CANCELLING
-                and all(dispatch.get(field) is None for field in ("action", "finalize", "restore"))):
-            # No dispatch means no merge side effects; re-evaluate the recovered TP on the current band.
+        checkpoint = {"tiny_state": data, "executors": executor_records or []}
+        if is_unstarted_merge_checkpoint(checkpoint):
+            # Only a fully proven no-side-effect checkpoint may restart merge evaluation.
             coordinator.state = TinyState.TP_ACTIVE
             coordinator.merge_id = None
             coordinator.merge_source_executor_id = None
@@ -1103,7 +1106,9 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 self.recovery_state = "READY"
                 return
             self._refresh_loss_exit_recovery_requirement(recovered["payload"])
-            self.restore_tiny_state(recovered["payload"].get("tiny_state"))
+            self.restore_tiny_state(
+                recovered["payload"].get("tiny_state"), recovered["payload"]["executors"]
+            )
             actions = []
             for record in recovered["payload"]["executors"]:
                 executor_id = record["executor_id"]

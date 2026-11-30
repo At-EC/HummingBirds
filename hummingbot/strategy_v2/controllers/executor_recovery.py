@@ -355,6 +355,44 @@ def _validate_lots(executor: dict) -> None:
             raise ValueError("pending merge order checkpoint must exactly match its own TP")
 
 
+def is_unstarted_merge_checkpoint(payload: dict) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    tiny_state = payload.get("tiny_state")
+    if not isinstance(tiny_state, dict) or tiny_state.get("state") != "MERGE_CANCELLING":
+        return False
+    if any(not tiny_state.get(field) for field in (
+            "cycle_id", "merge_id", "merge_source_executor_id")):
+        return False
+    dispatch = tiny_state.get("merge_dispatch", {})
+    if not isinstance(dispatch, dict) or any(
+            dispatch.get(field) is not None for field in ("action", "finalize", "restore")):
+        return False
+    records = payload.get("executors")
+    if not isinstance(records, list):
+        return False
+    executors_by_id = {
+        record.get("executor_id"): record for record in records if isinstance(record, dict)
+    }
+    source = executors_by_id.get(tiny_state["merge_source_executor_id"])
+    if source is None:
+        return False
+    tiny_config = source.get("executor_config", {}).get("tiny")
+    if not isinstance(tiny_config, dict) or tiny_config.get("cycle_id") != tiny_state["cycle_id"]:
+        return False
+    runtime = source.get("tiny_runtime")
+    if not isinstance(runtime, dict) or runtime.get("merge_id") is not None:
+        return False
+    if any(runtime.get(field) for field in (
+            "merge_pending", "merge_ready", "merge_completed",
+            "merge_finalized", "merge_restored", "merge_reconciled")):
+        return False
+    parent = executors_by_id.get(tiny_config.get("parent_l1_executor_id"))
+    if parent is None or parent.get("executor_config", {}).get("tiny") is not None:
+        return False
+    return parent.get("pending_l1_merge") is None and not parent.get("applied_tiny_merge_ids", [])
+
+
 def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
     tiny_state = payload.get("tiny_state")
     if tiny_state is None or tiny_state.get("state") != "MERGE_CANCELLING":
@@ -372,13 +410,7 @@ def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
     if not isinstance(runtime, dict):
         raise ValueError("Tiny coordinator and source merge checkpoints conflict")
     dispatch_action = tiny_state.get("merge_dispatch", {}).get("action")
-    pre_dispatch = (
-        dispatch_action is None and runtime.get("merge_id") is None
-        and not any(runtime.get(field) for field in (
-            "merge_pending", "merge_ready", "merge_completed",
-            "merge_finalized", "merge_restored", "merge_reconciled",
-        ))
-    )
+    pre_dispatch = is_unstarted_merge_checkpoint(payload)
     if runtime.get("merge_id") != merge_id and not pre_dispatch:
         raise ValueError("Tiny coordinator and source merge checkpoints conflict")
     parent_id = tiny_config.get("parent_l1_executor_id")
