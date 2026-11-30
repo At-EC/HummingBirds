@@ -55,7 +55,8 @@ class PaperOrderRecoveryAdapter:
             raise ValueError(f"Paper recovery database is missing: {db_path}")
         uri = f"file:{quote(db_path.resolve().as_posix(), safe='/')}?mode=ro"
         try:
-            with sqlite3.connect(uri, uri=True) as connection:
+            connection = sqlite3.connect(uri, uri=True)
+            try:
                 placeholders = ",".join("?" for _ in self._records)
                 order_ids = list(self._records)
                 status_rows = connection.execute(
@@ -68,6 +69,8 @@ class PaperOrderRecoveryAdapter:
                     f"WHERE order_id IN ({placeholders})",
                     order_ids,
                 ).fetchall()
+            finally:
+                connection.close()
         except sqlite3.Error as error:
             raise ValueError(f"Unable to read Paper recovery database: {db_path}") from error
         statuses = {order_id: [] for order_id in self._records}
@@ -79,6 +82,23 @@ class PaperOrderRecoveryAdapter:
         return statuses, trade_ids
 
     def _consistent_status(self, record: dict, events: list) -> str:
+        original = Decimal(str(record["original_amount"]))
+        filled = Decimal(str(record["filled_amount"]))
+        trade_ids = set(record.get("fill_checkpoint", {}).get("trade_ids", []))
+        internally_consistent = True
+        if record["status"] == "OPEN":
+            internally_consistent = filled == 0 and not trade_ids
+        elif record["status"] == "PARTIALLY_FILLED":
+            internally_consistent = 0 < filled < original
+        elif record["status"] == "FILLED":
+            internally_consistent = filled == original
+        if (filled > 0 and not trade_ids) or (trade_ids and filled == 0):
+            internally_consistent = False
+        if not internally_consistent:
+            raise ValueError(
+                f"Order state, amount, and trade IDs are inconsistent: {record['client_order_id']}"
+            )
+
         event_names = [status for status, _ in events]
         if "BuyOrderCompleted" in event_names or "SellOrderCompleted" in event_names:
             database_status = "FILLED"

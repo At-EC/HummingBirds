@@ -178,3 +178,73 @@ def test_sql_error_blocks_recovery_in_constructor(tmp_path):
 
     with pytest.raises(ValueError, match="database"):
         PaperOrderRecoveryAdapter(payload, db)
+
+
+async def test_open_order_with_positive_fill_and_matching_trade_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(status="OPEN", filled_amount="0.4", trade_ids=["fill-1"])
+    db = paper_db(tmp_path, [("BuyOrderCreated", 1000)], trade_ids=["fill-1"])
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+async def test_open_order_with_trade_but_zero_fill_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(status="OPEN", filled_amount="0", trade_ids=["fill-1"])
+    db = paper_db(tmp_path, [("BuyOrderCreated", 1000)], trade_ids=["fill-1"])
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+async def test_partial_order_with_zero_fill_and_no_trade_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(status="PARTIALLY_FILLED", filled_amount="0")
+    db = paper_db(tmp_path, [("BuyOrderCreated", 1000), ("OrderFilled", 1001)])
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+async def test_partial_order_with_complete_fill_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(
+        status="PARTIALLY_FILLED", filled_amount="1", trade_ids=["fill-1"]
+    )
+    db = paper_db(
+        tmp_path,
+        [("BuyOrderCreated", 1000), ("OrderFilled", 1001)],
+        trade_ids=["fill-1"],
+    )
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+async def test_partial_order_with_positive_fill_but_no_trade_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(status="PARTIALLY_FILLED", filled_amount="0.4")
+    db = paper_db(tmp_path, [("BuyOrderCreated", 1000), ("OrderFilled", 1001)])
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")
+
+
+async def test_filled_order_with_partial_amount_blocks(tmp_path):
+    import pytest
+
+    payload = payload_with_order(status="FILLED", filled_amount="0.4", trade_ids=["fill-1"])
+    db = paper_db(
+        tmp_path,
+        [("BuyOrderCreated", 1000), ("OrderFilled", 1001), ("BuyOrderCompleted", 1002)],
+        trade_ids=["fill-1"],
+    )
+
+    with pytest.raises(ValueError, match="inconsistent"):
+        await PaperOrderRecoveryAdapter(payload, db).fetch_order_snapshot("buy-order")

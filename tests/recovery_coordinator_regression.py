@@ -51,6 +51,27 @@ class RecoveryCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(coordinator.state, "BLOCKED")
             restorer.restore.assert_not_called()
 
+    async def test_paper_internal_consistency_value_error_blocks_recovery(self):
+        import tempfile
+        from pathlib import Path
+        from hummingbot.connector.exchange.paper_trade.paper_order_recovery import PaperOrderRecoveryAdapter
+        from paper_order_recovery_regression import paper_db, payload_with_order
+
+        payload = payload_with_order(status="OPEN", filled_amount="0.4", trade_ids=["fill-1"])
+        with tempfile.TemporaryDirectory() as directory:
+            db = paper_db(Path(directory), [("BuyOrderCreated", 1000)], trade_ids=["fill-1"])
+            adapter = PaperOrderRecoveryAdapter(payload, db)
+            store = MagicMock()
+            store.load.return_value = payload
+            restorer = MagicMock()
+            coordinator = RecoveryCoordinator(store, lambda: adapter, restorer)
+
+            await coordinator.reconcile([])
+
+            self.assertEqual(coordinator.state, "BLOCKED")
+            self.assertIn("inconsistent", coordinator.diagnostics()["error"])
+            restorer.restore.assert_not_called()
+
     async def test_valid_snapshots_restore_all_executors(self):
         import tempfile
         from pathlib import Path
