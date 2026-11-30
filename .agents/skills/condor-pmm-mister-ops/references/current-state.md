@@ -24,7 +24,7 @@
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
 - 恢复记录：容器内 `data/pmm_mister_loss_exit/runtime/pmm_mister_loss_exit_sample.json`
 - 实例数据宿主机目录：`/root/hummingbot-api/bots/instances/bot_20261126161333-20261126-161343/data`
-- 2026-11-30 10:01 UTC 修正部署后：容器 running，配置显式 `tiny_enabled: false`，运行配置类默认值也为 False；Condor Config 页面已显示该字段。旧 `/home/hummingbot/controllers` 挂载已移除，其余 8 项配置/数据/日志等挂载保留。
+- 2026-11-30 10:25 UTC 用户自行将实盘配置改为 `tiny_enabled: true`，每侧 20 USDT、spread 0.0012、TP 0.0028、冷却 60 秒、LIMIT。当前容器启动于 10:01 UTC，早于修改；只读检查仍为 WAIT_L1/generation 0、0 Tiny Executor、0 Tiny 订单，说明尚未经重启生效。旧 Controller 挂载已移除，其余 8 项挂载保留。
 - 修正部署的 170 笔基线中 167 笔保留：2 笔由预算不足远 TP 规则撤销，1 笔为普通非接管订单刷新；另有 8 笔新增，对照时共 175 笔开放订单。没有停止链路撤单。
 - 预算拒绝订单的恢复诊断曾保留一条本地 OPEN、交易所 UNKNOWN 的时序差异；当前启动日志没有恢复 BLOCK。该诊断差异需按失败订单后续落账继续观察，不能写成所有诊断均 READY。
 - `scripts/condor_recreate.py` 的健康检查会识别当前启动周期内的 Order/Executor recovery blocked，并忽略旧启动周期的历史错误。
