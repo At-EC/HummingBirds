@@ -7,7 +7,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.strategy_v2.controllers.executor_recovery import ExecutorRecoveryStore
+from hummingbot.strategy_v2.controllers.executor_recovery import (
+    ExecutorRecoveryStore,
+    validate_recovery_payload,
+)
 from hummingbot.strategy_v2.controllers.recovery_coordinator import RecoveryCoordinator
 from hummingbot.strategy_v2.executors.position_executor.recovery import ExecutorRuntimeRestorer
 from tiny_executor_regression import cancel_entry
@@ -112,3 +115,64 @@ def test_wave_5_aggregate_delta_and_later_baseline_details_are_exact_and_stable(
     restored.control_barriers()
     assert restored._strategy.cancel.call_count == cancel_count
     assert restored._strategy.sell.call_count == sell_count
+
+
+def test_wave_5_late_baseline_fill_snapshot_conserves_totals_across_saves(tmp_path):
+    original = make_tiny_with_tp(tp_price="100.100")
+    cancel_entry(original)
+    fee = AddedToCostTradeFee(percent=Decimal("0.001"))
+    fill_order(original, "tp-order", "0.2", "100.1", "legacy-fill", TradeType.SELL, trade_fee=fee)
+    record = original.snapshot_recovery_state()
+    record["take_profit_order"]["fees_quote"] = str(
+        original._take_profit_limit_order.cum_fees_quote
+    )
+    record = strip_to_legacy(record, preserve_fees=True, keep_marker=True)
+    restored = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(restored, record, snapshots_for(record))
+    order = restored._take_profit_limit_order.order
+    detailed_update = order.update_with_trade_update
+    aggregate_trade_ids = set()
+
+    def aggregate_update(update):
+        if update.trade_id in aggregate_trade_ids:
+            return
+        aggregate_trade_ids.add(update.trade_id)
+        order.executed_amount_base += update.fill_base_amount
+        order.executed_amount_quote += update.fill_quote_amount
+
+    order.update_with_trade_update = aggregate_update
+    fill_order(restored, "tp-order", "0.1", "100.1", "aggregate-new", TradeType.SELL, trade_fee=fee)
+    order.update_with_trade_update = detailed_update
+    fill_order(restored, "tp-order", "0.2", "100.1", "legacy-fill", TradeType.SELL, trade_fee=fee)
+    cancel_order(restored, "tp-order")
+
+    expected = (Decimal("0.3"), Decimal("30.03"), Decimal("0.03003"))
+    assert restored._current_l1_exit_totals(
+        fill_events=restored._tiny_exit_fill_events
+    ) == expected
+    assert restored.amount_to_close == Decimal("0.3")
+
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "store")
+    saved_record = ExecutorRuntimeRestorer.snapshot(restored)
+    validate_recovery_payload(payload_for(saved_record))
+    store.save(payload_for(saved_record))
+
+    history = saved_record["tiny_historical_exit_orders"][0]
+    assert history["original_amount"] == "0.6"
+    assert history["filled_amount"] == "0.3"
+    assert history["executed_amount_quote"] == "30.03"
+    assert history["fees_quote"] == "0.03003"
+    assert [fill["trade_id"] for fill in history["fills"]] == ["aggregate-new"]
+    assert history["aggregate_baseline"]["trade_ids"] == ["legacy-fill"]
+
+    restarted = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(restarted, store.load()["executors"][0], {})
+    assert restarted._current_l1_exit_totals(
+        fill_events=restarted._tiny_exit_fill_events
+    ) == expected
+    assert restarted.amount_to_close == Decimal("0.3")
+
+    second_record = ExecutorRuntimeRestorer.snapshot(restarted)
+    assert second_record["tiny_historical_exit_orders"] == saved_record["tiny_historical_exit_orders"]
+    validate_recovery_payload(payload_for(second_record))
+    store.save(payload_for(second_record))

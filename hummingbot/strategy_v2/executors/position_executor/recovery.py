@@ -178,11 +178,27 @@ class ExecutorRuntimeRestorer:
             record["fills"] = [
                 fill for fill in record["fills"] if fill["trade_id"] not in baseline_trade_ids
             ]
+            detailed_base = sum(
+                (Decimal(fill["amount"]) for fill in record["fills"]), Decimal("0")
+            )
+            detailed_quote = sum(
+                (Decimal(fill["quote"]) for fill in record["fills"]), Decimal("0")
+            )
             detailed_fees = sum(
                 (Decimal(fill["fee_quote"]) for fill in record["fills"]), Decimal("0")
             )
-            baseline_fees = Decimal(baseline["fees_quote"]) if baseline is not None else Decimal("0")
-            record["fees_quote"] = str(detailed_fees + baseline_fees)
+            if baseline is not None:
+                record["filled_amount"] = str(Decimal(baseline["filled_base"]) + detailed_base)
+                record["executed_amount_quote"] = str(
+                    Decimal(baseline["filled_quote"]) + detailed_quote
+                )
+                record["fees_quote"] = str(Decimal(baseline["fees_quote"]) + detailed_fees)
+                detailed_trade_ids = {fill["trade_id"] for fill in record["fills"]}
+                record["fill_checkpoint"]["trade_ids"] = sorted(
+                    baseline_trade_ids | detailed_trade_ids
+                )
+            else:
+                record["fees_quote"] = str(detailed_fees)
             history.append(record)
         return history
 
