@@ -161,7 +161,7 @@ class ExecutorRuntimeRestorer:
             }
 
     @classmethod
-    def _normalize_tiny_exit_record(cls, record, executor) -> None:
+    def _normalize_tiny_exit_record(cls, record, executor, tracked) -> None:
         if record is None:
             return
         cls._attach_tiny_aggregate_baseline(record, executor)
@@ -193,6 +193,20 @@ class ExecutorRuntimeRestorer:
         else:
             record["fees_quote"] = str(detailed_fees)
 
+        current_state = tracked.order.current_state if tracked.order is not None else None
+        if current_state in (OrderState.CANCELED, OrderState.FAILED, OrderState.FILLED):
+            record["status"] = current_state.name
+        else:
+            filled = Decimal(record["filled_amount"])
+            original = Decimal(record["original_amount"])
+            if filled == 0:
+                record["status"] = "OPEN"
+            elif filled < original:
+                record["status"] = "PARTIALLY_FILLED"
+            elif filled == original:
+                # A missing real Completed event still makes the Paper adapter block.
+                record["status"] = "FILLED"
+
     @classmethod
     def _snapshot_tiny_history(cls, executor) -> list:
         history = []
@@ -201,7 +215,7 @@ class ExecutorRuntimeRestorer:
             if order is None or order.trade_type != executor.close_order_side:
                 continue
             record = cls._snapshot_order(tracked, include_fills=True)
-            cls._normalize_tiny_exit_record(record, executor)
+            cls._normalize_tiny_exit_record(record, executor, tracked)
             if not record["fills"] and Decimal(record["filled_amount"]) == 0:
                 continue
             record["record_kind"] = "tiny_historical_exit"
@@ -282,7 +296,9 @@ class ExecutorRuntimeRestorer:
             "tiny_merge_reconciliation_required": executor._tiny_merge_reconciliation_required,
         }
         if config.tiny is not None:
-            cls._normalize_tiny_exit_record(take_profit_order, executor)
+            cls._normalize_tiny_exit_record(
+                take_profit_order, executor, executor._take_profit_limit_order
+            )
             record["tiny_historical_exit_orders"] = cls._snapshot_tiny_history(executor)
             record["tiny_exit_history_version"] = 1
             record["tiny_exit_history_complete"] = True
