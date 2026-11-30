@@ -76,7 +76,7 @@
 - 真实 `binance_paper_trade` 已验证 Tiny 成交、另一侧撤单终态、实际成交 TP、TP 成交、冷却与新 L1 代次门控、下一轮重建及普通 L1 成交/TP。
 - PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；Paper Executor 具有 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。v4 连续两次 SIGKILL 均恢复原 cycle/Executor 并只续挂一个正确 LIMIT TP。
 - 更正此前观察结论：v5 实际触发过合并，但 Prepare 前快照校验误 BLOCK。现已修复前置校验、真正 pre-dispatch 回滚和 Prepare 后未 dispatch 窗口；validator 与 Controller 共用严格判定。
-- 修复后的 LIMIT 自然合并正在 v8 隔离复验；完成前不宣称通过。MARKET 前置实验因多段成交数量精度不一致而安全 BLOCK，未用于验收。所有 Paper 日志和数据卷保留。
+- 修复后的 v8 完成 10 分钟 LIMIT 自然合并复验，未出现 applied merge，日志无 ERROR 或恢复阻断；真实合并验收仍未通过。MARKET 前置实验因多段成交数量精度不一致而安全 BLOCK，未用于验收。v1-v8 最终全部停止，所有 Paper 日志和数据卷保留。
 - 设计与计划新增 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 
 ## 常用入口
