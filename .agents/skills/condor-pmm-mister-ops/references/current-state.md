@@ -6,7 +6,7 @@
 
 - 远程仓库：`https://github.com/At-EC/HummingBirds.git`
 - 当前功能分支：`feat/keep-open-orders-recovery`
-- 最近验证的策略修复提交：`0755aac fix: stop legacy quickstart without canceling orders`
+- 最近验证的策略修复提交：`eb3bf24 fix: allow controllers from target image`
 - 近期恢复提交：`8d73efb`（TP 快照去重）、`26d24da`（完成退出释放锁）
 - Condor 状态发布提交：`12d05cd feat: publish recovery state to Condor`
 - Condor API 服务器本地提交：`2ee1a45 fix: surface blocked order recovery in bot status`（未宣称已推送其上游仓库）
@@ -18,15 +18,15 @@
 
 - SSH 主机：`root@103.193.150.25`；使用本地既有密钥和 `known_hosts`，秘密不进入仓库。
 - Bot 容器：`bot_20261126161333-20261126-161343`
-- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-controlled-merge-0755aac`
+- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-controlled-merge-eb3bf24`
 - Controller：`pmm_mister_loss_exit`
 - Controller 配置 ID：`pmm_mister_loss_exit_sample`
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
 - 恢复记录：容器内 `data/pmm_mister_loss_exit/runtime/pmm_mister_loss_exit_sample.json`
 - 实例数据宿主机目录：`/root/hummingbot-api/bots/instances/bot_20261126161333-20261126-161343/data`
-- 2026-11-30 09:29 UTC 部署后检查：容器 running，恢复 READY、0 差异、0 退出锁，Tiny=false；当前 170 笔开放订单，169 OPEN、1 PARTIALLY_FILLED，09:29:02 有新订单事件。
-- 本次 170 笔部署前基线中 169 笔保留，1 笔由既有“预算不足撤销远 TP”规则撤销，另有 1 笔新正常订单；不是停止链路撤单。176 条接管记录全部有保护标记。
-- 旧 quickstart 缺少新 CLI 元数据，首次停止返回 code 2 且未重建。`0755aac` 修复为接管后 SIGKILL 跳过应用撤单；首次重建后 5 秒健康检查早于日志就绪，随后确认策略、用户流和 MQTT 正常。
+- 2026-11-30 10:01 UTC 修正部署后：容器 running，配置显式 `tiny_enabled: false`，运行配置类默认值也为 False；Condor Config 页面已显示该字段。旧 `/home/hummingbot/controllers` 挂载已移除，其余 8 项配置/数据/日志等挂载保留。
+- 修正部署的 170 笔基线中 167 笔保留：2 笔由预算不足远 TP 规则撤销，1 笔为普通非接管订单刷新；另有 8 笔新增，对照时共 175 笔开放订单。没有停止链路撤单。
+- 预算拒绝订单的恢复诊断曾保留一条本地 OPEN、交易所 UNKNOWN 的时序差异；当前启动日志没有恢复 BLOCK。该诊断差异需按失败订单后续落账继续观察，不能写成所有诊断均 READY。
 - `scripts/condor_recreate.py` 的健康检查会识别当前启动周期内的 Order/Executor recovery blocked，并忽略旧启动周期的历史错误。
 
 ## 2026-11-28 恢复与 Condor 状态修复
@@ -70,11 +70,11 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- L1 Tiny、Paper 恢复、合并时序和双向真实连接器集成均通过审查。最新代码/部署提交 `0755aac`；实盘配置保持 `tiny_enabled=false`，本次只更新代码，没有启用 Tiny。
-- 最终部署镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-controlled-merge-0755aac`，主会话显式全部测试文件复验 375 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
+- L1 Tiny、Paper 恢复、合并时序和双向真实连接器集成均通过审查。最新代码/部署提交 `eb3bf24`；实盘配置显式 `tiny_enabled=false`，没有启用 Tiny。
+- 最终部署镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-controlled-merge-eb3bf24`，主会话显式全部测试文件复验 380 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
 - 公共行情 Paper 已验证 Tiny 成交、撤单终态、TP、冷却与重建；v4 连续两次 SIGKILL 均恢复原 cycle/Executor 并只续挂一个正确 LIMIT TP。
 - `tests/paper_controlled_merge_regression.py` 使用真实 PaperTradeExchange、CompositeOrderBook 和原生事件，全程 READY，BUY 与 SELL 两侧均完成 Prepare/Merge/Finalize；父 TP 价格不变，数量、虚拟 lot、entry quote 和非零费用守恒，无额外 Tiny 入场对。
-- 可控集成还修复了 Merge 动作前 persist 的父收据误报；严格无副作用窗口只规范化磁盘 dispatch 副本，运行 latch 不变。旧 quickstart 的保留订单停止回退另有独立测试，失败后不会删除或重建容器。
+- 可控集成还修复了 Merge 动作前 persist 的父收据误报。`eb3bf24` 新增 `--use-image-controllers`，只跳过旧 Controller 代码挂载，目标镜像验证失败会在接管/停止/删除前拒绝；rollback 保持原挂载环境。
 - 自然公共行情合并在 v8 的 10 分钟观察中仍未出现；这与可控真实连接器合并通过是不同证据，不宣称自然行情验收。v1-v8 最终全部停止，所有 Paper 日志和数据卷保留。
 - Paper 恢复设计与计划位于 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 

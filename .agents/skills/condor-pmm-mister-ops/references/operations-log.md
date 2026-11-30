@@ -260,3 +260,13 @@
 - 验证：SELL 独立成交、另一侧撤单、BUY TP、越界 Prepare/Merge/Finalize、价格/数量/lot/费用守恒均通过；独立审查无剩余问题。主会话最终全文件 375 passed。实盘恢复 READY、0 差异、0 锁，170 笔基线中 169 笔保留，1 笔按既有预算远 TP 规则撤销，1 笔新增；当前 170 笔开放订单，Tiny=false。
 - 提交与部署：SELL 测试 `41bf2da`，旧容器停止修复 `0755aac`；实盘容器已切换到该镜像并正常运行，配置未改。
 - 遗留问题：可控双向 Paper 合并不覆盖真实部分成交、网络排队或本次新增 SIGKILL 对账；自然公共行情合并仍未发生。首次 5 秒健康检查可能早于日志就绪，需要看后续实际启动证据。
+
+
+## 2026-11-30：修复旧 Controller 挂载覆盖并显式关闭 Tiny
+
+- 用户目标：确认实盘配置中看不到 `tiny_enabled` 的原因，并确保新版本真正部署。
+- 实际改动：`condor_recreate.py` 新增 `--use-image-controllers`；只移除 `/home/hummingbot/controllers` 旧代码挂载，其他实例挂载保留。实盘配置备份后显式追加 `tiny_enabled: false`，并使用 `eb3bf24` 镜像保留订单重建。
+- 新发现：镜像本身包含新 Controller，但原容器整个 controllers bind mount 覆盖了它，导致运行类没有 tiny_enabled。不能只看镜像标签判断运行代码版本。旧 quickstart 停止回退已由 `0755aac` 修复并用于本次重建。
+- 验证：新选项独立审查通过，主会话全文件 380 passed。部署后运行类包含 tiny_enabled 且默认 False，Condor Config 页面实际显示 `tiny_enabled: false`。170 笔基线中 167 笔保留，2 笔预算远 TP 撤销、1 笔普通刷新，8 笔新增，对照时 175 笔开放订单；无停止链路撤单。
+- 提交与部署：代码提交 `eb3bf24`；实盘镜像 `v2.17.0-tiny-paper-controlled-merge-eb3bf24`，配置和代码挂载已修正，Bot running。
+- 遗留问题：预算拒绝订单的只读恢复诊断存在一条本地 OPEN / 交易所 UNKNOWN 的落账时序差异；当前启动日志无恢复 BLOCK，但需继续观察，不宣称全部诊断 READY。自然公共行情合并未发生，实盘 Tiny 未启用。
