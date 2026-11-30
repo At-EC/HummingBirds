@@ -516,6 +516,8 @@ async def test_real_connector_l1_tiny_merge_conserves_lots_fees_and_ready_checkp
     assert len(scenario.events(BuyOrderCreatedEvent)) == 2
     assert len(scenario.events(SellOrderCreatedEvent)) == 5
 
+    await drive_real_next_cycle_after_merge(scenario, parent, source)
+
 
 async def test_real_connector_sell_l1_tiny_merge_conserves_lots_fees_and_ready_checkpoint(
         tmp_path):
@@ -713,3 +715,113 @@ async def test_real_connector_sell_l1_tiny_merge_conserves_lots_fees_and_ready_c
         scenario.l1[TradeType.BUY]._open_order.order_id,
         opposite_entry, parent_tp, tiny_tp, merged_tp,
     }
+
+    await drive_real_next_cycle_after_merge(scenario, parent, source)
+
+
+async def drive_real_next_cycle_after_merge(scenario, parent, source):
+    """Continue Finalize through MERGED persistence and real next-cycle entries."""
+    controller = scenario.controller
+    coordinator = controller._tiny_coordinator
+    merge_id = source._tiny_merge_id
+    previous_cycle = source.config.tiny.cycle_id
+    previous_requests = set(scenario.strategy.order_requests)
+
+    # Finalize has stopped the source; the following controller step has already
+    # called note_merged. Persist that exact MERGED state before the next cycle.
+    assert source._tiny_merge_finalized
+    assert coordinator.state == TinyState.MERGED
+    controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    merged_saved = scenario.store.load()
+    assert merged_saved["tiny_state"]["state"] == "MERGED"
+    assert merge_id in merged_saved["tiny_state"]["applied_merge_ids"]
+    merged_source = next(
+        record for record in merged_saved["executors"]
+        if record["executor_id"] == source.config.id
+    )
+    merged_parent = next(
+        record for record in merged_saved["executors"]
+        if record["executor_id"] == parent.config.id
+    )
+    assert merged_source["tiny_runtime"]["merge_finalized"] is True
+    assert merge_id in merged_parent["applied_tiny_merge_ids"]
+    assert controller.recovery_state == "READY"
+
+    next_band = TinyBand(
+        3, "l1-buy-3", "l1-sell-3", Decimal("98"), Decimal("102")
+    )
+    creates = scenario.step(coordinator.cooldown_until, next_band)
+
+    assert len(creates) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in creates)
+    assert coordinator.state == TinyState.ENTRY_ACTIVE
+    assert coordinator.cycle_id != previous_cycle
+    new_cycle = coordinator.cycle_id
+    scenario.execute(creates)
+
+    new_tiny = [
+        executor for executor in scenario.executors
+        if executor.config.tiny is not None
+        and executor.config.tiny.cycle_id == new_cycle
+    ]
+    assert len(new_tiny) == 2
+    assert all(executor._open_order is None for executor in new_tiny)
+    assert controller.recovery_state == "READY"
+    # The action-before persist can contain the first new executor before either
+    # has placed an order; its config/runtime cycle must remain self-consistent.
+    pre_entry_saved = scenario.store.load()
+    assert pre_entry_saved["tiny_state"]["cycle_id"] == new_cycle
+    pre_entry_current = [
+        record for record in pre_entry_saved["executors"]
+        if (record["executor_config"].get("tiny") or {}).get("cycle_id") == new_cycle
+    ]
+    assert len(pre_entry_current) == 1
+    for record in pre_entry_saved["executors"]:
+        config = record["executor_config"]
+        if (config.get("tiny") or {}).get("cycle_id") == new_cycle:
+            assert record["tiny_runtime"]["cycle_id"] == new_cycle
+            assert record["open_order"] is None
+
+    await scenario.control_all()
+
+    assert controller.recovery_state == "READY"
+    assert set(scenario.strategy.order_requests) - previous_requests == {
+        executor._open_order.order_id for executor in new_tiny
+    }
+    for executor in new_tiny:
+        order_id = executor._open_order.order_id
+        order = executor._paper_trade_orders[order_id]
+        event_type = (
+            BuyOrderCreatedEvent if executor.config.side == TradeType.BUY
+            else SellOrderCreatedEvent
+        )
+        assert order.current_state == OrderState.OPEN
+        assert order.order_type == OrderType.LIMIT
+        assert order.trade_type == executor.config.side
+        assert len(scenario.events(event_type, order_id)) == 1
+        assert order_id in scenario.active_order_ids
+
+    controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    current_saved = scenario.store.load()
+    current_records = [
+        record for record in current_saved["executors"]
+        if (record["executor_config"].get("tiny") or {}).get("cycle_id") == new_cycle
+    ]
+    assert len(current_records) == 2
+    for record in current_records:
+        assert record["tiny_runtime"]["cycle_id"] == new_cycle
+        assert record["open_order"]["status"] == "OPEN"
+        assert record["open_order"]["client_order_id"] in scenario.active_order_ids
+
+    # Repeating control neither duplicates entries nor repeats the old merge.
+    request_count = len(scenario.strategy.order_requests)
+    await scenario.control_all()
+    assert len(scenario.strategy.order_requests) == request_count
+    assert len(parent._applied_tiny_merge_ids) == 1
+    assert source._tiny_merge_finalized
+    assert scenario.step(scenario.now + 1, next_band) == []
+    assert controller.recovery_state == "READY"
