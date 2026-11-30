@@ -1082,7 +1082,7 @@ def test_prepared_but_not_dispatched_restart_preserves_merge_identity(tmp_path):
     assert len(restarted.executors) == 2
 
 
-def ready_completed_cycle_handoff(tmp_path):
+def ready_completed_cycle_handoff(tmp_path, fill_amount="0.2"):
     scenario = PaperTinyScenario(tiny_side=TradeType.BUY)
     controller = scenario.controller
     controller.recovery_state = "READY"
@@ -1092,7 +1092,7 @@ def ready_completed_cycle_handoff(tmp_path):
     controller._recovery_last_snapshots = None
 
     source = scenario.tiny[TradeType.BUY]
-    scenario.fill(source, "open", amount="0.2", trade_id="handoff-old-entry")
+    scenario.fill(source, "open", amount=fill_amount, trade_id="handoff-old-entry")
     scenario.finish_entries()
     scenario.close_tp(source)
     assert scenario.step(scenario.now + 1) == []
@@ -1249,3 +1249,74 @@ def test_entry_active_crash_restore_still_blocks_untracked_open_orders(tmp_path)
     assert restarted.controller._recovery_pending == {}
     assert restarted.controller._recovery_actions == []
     assert restarted.order_requests == {}
+
+
+def close_only_handoff_payload(tmp_path):
+    scenario, creates, band, old_cycle = ready_completed_cycle_handoff(
+        tmp_path, fill_amount="0.008"
+    )
+    records = [executor.snapshot_recovery_state() for executor in scenario.executors]
+    retired = next(
+        record for record in records
+        if record.get("tiny_runtime") is not None
+        and Decimal(record["tiny_runtime"]["filled_amount"]) == Decimal("0.008")
+    )
+    assert retired["tiny_runtime"]["entry_finished"] is True
+    assert retired["tiny_runtime"]["entry_terminal"] is True
+    assert retired["tiny_runtime"]["merge_finalized"] is False
+    retired["close_order"] = retired["take_profit_order"]
+    retired["take_profit_order"] = None
+    retired["open_order"] = None
+    assert retired["close_order"]["status"] == "FILLED"
+    payload = {
+        "schema_version": 1,
+        "controller_id": scenario.controller.config.id,
+        "connector_name": scenario.controller.config.connector_name,
+        "trading_pair": scenario.controller.config.trading_pair,
+        "updated_at": scenario.now,
+        "executors": records,
+        "tiny_state": scenario.controller.snapshot_tiny_state(),
+    }
+    return payload, scenario, creates, band, old_cycle
+
+
+def test_close_only_real_tiny_retirement_persists_and_retries_pre_create(tmp_path):
+    payload, scenario, creates, band, _ = close_only_handoff_payload(tmp_path)
+    controller = scenario.controller
+
+    # This is the observed production shape: actual entry, no open/TP record,
+    # and exactly one FILLED close_order from the completed previous cycle.
+    controller.persist_recovery_snapshots(payload["executors"])
+
+    assert controller.recovery_state == "READY"
+    crashed = controller._recovery_coordinator.store.load()
+    assert crashed["tiny_state"]["state"] == "ENTRY_ACTIVE"
+    scenario.execute(creates)
+    assert controller.recovery_state == "READY"
+    assert len([
+        executor for executor in scenario.executors
+        if executor.config.tiny is not None
+        and executor.config.tiny.parent_l1_generation == band.generation
+    ]) == 2
+
+    restarted = PaperTinyScenario(tiny_side=TradeType.BUY, bootstrap=False)
+    restarted.band = band
+    restarted.now = crashed["updated_at"]
+    restarted.controller.restore_tiny_state(crashed["tiny_state"], crashed["executors"])
+    restarted.controller.recovery_state = "READY"
+    restored = restarted.controller._tiny_coordinator
+    assert restored.state == TinyState.TP_WAIT_REFRESH
+    assert restored.not_before_generation == band.generation - 1
+
+    retry = restarted.step(restarted.now, band)
+    assert len(retry) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in retry)
+    restarted.execute(retry)
+    assert len(restarted.executors) == 2
+    for executor in restarted.executors:
+        executor.control_open_order()
+    assert len(restarted.order_requests) == 2
+    for executor in restarted.executors:
+        executor.control_open_order()
+    assert len(restarted.order_requests) == 2
+    assert restarted.controller.recovery_state == "READY"

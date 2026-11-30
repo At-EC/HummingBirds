@@ -532,10 +532,11 @@ def is_retired_tiny_executor(record: dict) -> bool:
     current_orders = [record.get(field) for field in ("open_order", "take_profit_order", "close_order")]
     if filled == 0:
         return all(order is None for order in current_orders)
-    take_profit = record.get("take_profit_order")
+    exit_records = [record.get("take_profit_order"), record.get("close_order")]
+    present = [order for order in exit_records if order is not None]
     return (
-        filled > 0 and take_profit is not None
-        and take_profit.get("status") == "FILLED" and record.get("close_order") is None
+        filled > 0 and len(present) == 1
+        and present[0].get("status") == "FILLED"
     )
 
 

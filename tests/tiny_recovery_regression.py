@@ -835,3 +835,43 @@ def test_new_entry_cycle_still_blocks_unfinished_old_tiny(unfinished):
 
     with pytest.raises(ValueError, match="cycle"):
         validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("mode,allowed", [
+    ("take_profit_only", True),
+    ("close_only", True),
+    ("both", False),
+    ("neither", False),
+    ("take_profit_not_filled", False),
+    ("close_not_filled", False),
+])
+def test_retired_tiny_requires_exactly_one_filled_exit_record(tmp_path, mode, allowed):
+    from paper_tiny_cycle_regression import close_only_handoff_payload
+
+    payload, _, _, _, _ = close_only_handoff_payload(tmp_path)
+    record = next(
+        record for record in payload["executors"]
+        if record.get("tiny_runtime") is not None
+        and Decimal(record["tiny_runtime"]["filled_amount"]) == Decimal("0.008")
+    )
+    if mode == "take_profit_only":
+        record["take_profit_order"] = record["close_order"]
+        record["close_order"] = None
+    elif mode == "both":
+        record["take_profit_order"] = deepcopy(record["close_order"])
+        record["take_profit_order"]["client_order_id"] = "distinct-tp-history"
+    elif mode == "neither":
+        record["take_profit_order"] = None
+        record["close_order"] = None
+    elif mode == "take_profit_not_filled":
+        record["take_profit_order"] = record["close_order"]
+        record["close_order"] = None
+        record["take_profit_order"]["status"] = "OPEN"
+    elif mode == "close_not_filled":
+        record["close_order"]["status"] = "OPEN"
+
+    if allowed:
+        validate_recovery_payload(payload)
+    else:
+        with pytest.raises(ValueError, match="cycle"):
+            validate_recovery_payload(payload)
