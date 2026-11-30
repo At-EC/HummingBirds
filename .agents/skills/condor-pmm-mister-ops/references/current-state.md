@@ -6,7 +6,7 @@
 
 - 远程仓库：`https://github.com/At-EC/HummingBirds.git`
 - 当前功能分支：`feat/keep-open-orders-recovery`
-- 最近验证的策略修复提交：`7ee07da fix: make Paper recovery startup idempotent`
+- 最近验证的策略修复提交：`251052d fix: distinguish unstarted Tiny merge recovery`
 - 近期恢复提交：`8d73efb`（TP 快照去重）、`26d24da`（完成退出释放锁）
 - Condor 状态发布提交：`12d05cd feat: publish recovery state to Condor`
 - Condor API 服务器本地提交：`2ee1a45 fix: surface blocked order recovery in bot status`（未宣称已推送其上游仓库）
@@ -71,12 +71,12 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- L1 Tiny 和 Paper 恢复已完成任务级及整体代码审查，最终结论 Ready to merge: Yes。最新代码提交 `7ee07da`；默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
-- 最终代码镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-recovery-7ee07da`，显式全部测试文件 364 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
+- L1 Tiny、Paper 恢复及合并时序已完成任务级和整体审查，最终 Ready to merge: Yes。最新代码提交 `251052d`；默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
+- 最终代码镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-merge-251052d`，显式全部测试文件 371 passed、6 条既有弃用警告。Paper 必须使用 LIMIT；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
 - 真实 `binance_paper_trade` 已验证 Tiny 成交、另一侧撤单终态、实际成交 TP、TP 成交、冷却与新 L1 代次门控、下一轮重建及普通 L1 成交/TP。
-- 新增 PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；异常成交、金额或状态冲突会 BLOCK。Paper Executor 增加 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。
-- `pmm-tiny-paper-v4` 在 05:55 UTC 和 05:56 UTC 连续两次 SIGKILL 恢复成功：保持原 Tiny cycle/Executor，每次仅续挂一个价格 761.7802、剩余数量 0.0131402 的 LIMIT SELL TP，无 MARKET、无 BLOCK、无额外 Tiny 入场对。
-- 真实自然 Tiny→L1 合并经过 10 分钟公共行情观察仍未触发，状态保持 TP_ACTIVE；合并验收未通过，不能以回归测试替代。`pmm-tiny-paper-v1` 至 `v4` 最终均已停止，所有日志和数据卷保留。
+- PaperOrderRecoveryAdapter 使用当前 Bot meta 指定的 SQLite 与恢复 JSON 交叉核对；Paper Executor 具有 READY 硬门控、取消后剩余量续挂和幂等控制循环启动。v4 连续两次 SIGKILL 均恢复原 cycle/Executor 并只续挂一个正确 LIMIT TP。
+- 更正此前观察结论：v5 实际触发过合并，但 Prepare 前快照校验误 BLOCK。现已修复前置校验、真正 pre-dispatch 回滚和 Prepare 后未 dispatch 窗口；validator 与 Controller 共用严格判定。
+- 修复后的 LIMIT 自然合并正在 v8 隔离复验；完成前不宣称通过。MARKET 前置实验因多段成交数量精度不一致而安全 BLOCK，未用于验收。所有 Paper 日志和数据卷保留。
 - 设计与计划新增 `docs/superpowers/specs/2026-11-29-paper-order-recovery-design.md`、`docs/superpowers/plans/2026-11-29-paper-order-recovery.md`。PR #1 继续保持 Draft，任何实盘启用都需要后续单独授权。
 
 ## 常用入口

@@ -220,3 +220,13 @@
 - 验证：后台观察正常结束并保存 merge-observation.json；v1-v4 最终均为 Exited(0)，日志与数据卷全部保留；实盘容器仍运行且未被本次操作修改。
 - 提交与部署：仅更新项目记忆和 Draft PR；无镜像或 Bot 部署。
 - 遗留问题：真实 Tiny→L1 合并未观察；如后续需要该项验收，应另开隔离实例并设计更容易合法出现父 L1 成交与 Tiny TP 越界的参数，不篡改数据库或订单状态。
+
+
+## 2026-11-30：更正合并观察并修复 Prepare 前快照阻断
+
+- 用户目标：以最终修复版本重新验证真实 Tiny→L1 合并，不修改实盘。
+- 实际改动：修复 Prepare 前持久化误阻断；新增共享 `is_unstarted_merge_checkpoint()`；真正 pre-dispatch 可安全回滚续挂后重试，Prepare 后未 dispatch 窗口保留原 merge ID 继续。更新设计验证记录和 PR。
+- 新发现：此前“v5 未触发”结论不准确。v5 日志在 06:21:59 UTC 明确出现 `Tiny coordinator and source merge checkpoints conflict`，证明合并已触发但被前置快照校验阻断。MARKET 前置实验另因 Paper 多段成交数量精度不一致安全 BLOCK，不适用于该验收。
+- 验证：真正 pre-dispatch 与 Prepare 后双窗口均完成真实 Orchestrator/恢复组合测试；父数量保持 0.84，无额外 Tiny 入场，旧 merge ID 不误标应用。整体复审 Ready to merge: Yes；最终镜像 `v2.17.0-tiny-paper-merge-251052d` 全文件 371 passed。
+- 提交与部署：代码提交至 `251052d` 并推送，本地 main 同步；仅隔离 Paper 使用新镜像，实盘未改。
+- 遗留问题：最终 LIMIT 自然合并正在 v8 复验，结果另记；观察未完成前保持 Draft。
