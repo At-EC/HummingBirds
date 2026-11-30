@@ -103,6 +103,62 @@ def namespace_order_ids(record, prefix):
     return record
 
 
+def pre_dispatch_merge_payload():
+    source = make_tiny_with_tp()
+    target = make_l1_with_tp()
+    coordinator = TinyCoordinator()
+    coordinator.restore({
+        "state": "MERGE_CANCELLING",
+        "cycle_id": "tiny-1",
+        "generation": 2,
+        "not_before_generation": 1,
+        "cooldown_until": 0,
+        "applied_merge_ids": [],
+        "merge_id": "merge-1",
+        "merge_source_executor_id": source.config.id,
+    })
+    payload = valid_payload()
+    payload.update({
+        "connector_name": "binance_paper_trade",
+        "trading_pair": "ETH-USDT",
+        "executors": [
+            namespace_order_ids(source.snapshot_recovery_state(), "source"),
+            namespace_order_ids(target.snapshot_recovery_state(), "l1"),
+        ],
+        "tiny_state": {
+            **coordinator.snapshot(),
+            "merge_dispatch": {"action": None, "finalize": None, "restore": None},
+        },
+    })
+    return payload
+
+
+def test_pre_dispatch_merge_checkpoint_without_source_or_parent_state_is_valid():
+    payload = pre_dispatch_merge_payload()
+    source = payload["executors"][0]
+    parent = payload["executors"][1]
+    assert source["tiny_runtime"]["merge_id"] is None
+    assert source["tiny_runtime"]["merge_pending"] is False
+    assert parent["pending_l1_merge"] is None
+    assert parent["applied_tiny_merge_ids"] == []
+
+    validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("mutation", ["dispatched", "other_source_merge", "source_pending"])
+def test_pre_dispatch_merge_checkpoint_conflicts_still_block(mutation):
+    payload = pre_dispatch_merge_payload()
+    if mutation == "dispatched":
+        payload["tiny_state"]["merge_dispatch"]["action"] = "merge-1"
+    elif mutation == "other_source_merge":
+        payload["executors"][0]["tiny_runtime"]["merge_id"] = "other-merge"
+    else:
+        payload["executors"][0]["tiny_runtime"]["merge_pending"] = True
+
+    with pytest.raises(ValueError, match="merge"):
+        validate_recovery_payload(payload)
+
+
 def merge_recovery_payload():
     source = make_tiny_with_tp()
     assert source.prepare_tiny_merge("tiny-1", "merge-1")

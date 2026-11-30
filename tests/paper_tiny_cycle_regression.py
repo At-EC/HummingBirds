@@ -17,7 +17,10 @@ from hummingbot.core.event.events import (
     SellOrderCreatedEvent,
 )
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
-from hummingbot.strategy_v2.controllers.executor_recovery import RecoveredOrderSnapshot
+from hummingbot.strategy_v2.controllers.executor_recovery import (
+    ExecutorRecoveryStore,
+    RecoveredOrderSnapshot,
+)
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.position_executor.data_types import (
     PositionExecutorConfig,
@@ -872,3 +875,40 @@ def test_paper_recovery_resume_does_not_revive_terminated_on_start():
     assert executor._paper_recovery_resume_status is None
     executor._strategy.sell.assert_not_called()
     executor._strategy.buy.assert_not_called()
+
+
+def test_ready_prepare_merge_persists_pre_dispatch_checkpoint_before_action(tmp_path):
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY, tiny_tp_outside_l1=True)
+    controller = scenario.controller
+    controller.recovery_state = "READY"
+    del controller.persist_recovery_snapshots
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "runtime")
+    controller._recovery_coordinator = SimpleNamespace(store=store)
+    controller._recovery_last_snapshots = None
+
+    parent, _ = scenario.fill_parent_and_place_tp()
+    source = scenario.tiny[TradeType.BUY]
+    scenario.fill(source, "open", amount="0.04", trade_id="pre-dispatch-entry")
+    scenario.finish_entries()
+    prepare = scenario.step(scenario.now + 1)
+
+    assert len(prepare) == 1 and isinstance(prepare[0], PrepareTinyMergeAction)
+    assert controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+    assert controller._tiny_merge_action_sent is None
+    assert source._tiny_merge_id is None
+    assert not source._tiny_merge_pending
+    assert parent._pending_l1_merge is None
+    assert not parent._applied_tiny_merge_ids
+
+    scenario.execute(prepare)
+
+    assert controller.recovery_state == "READY"
+    assert source._tiny_merge_pending
+    assert source._tiny_merge_id == prepare[0].merge_id
+    saved = store.load()
+    assert saved["tiny_state"]["merge_dispatch"]["action"] is None
+    saved_source = next(
+        record for record in saved["executors"] if record["executor_id"] == source.config.id
+    )
+    assert saved_source["tiny_runtime"]["merge_id"] is None
+    assert saved_source["tiny_runtime"]["merge_pending"] is False

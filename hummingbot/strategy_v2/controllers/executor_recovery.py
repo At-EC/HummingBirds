@@ -369,7 +369,17 @@ def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
     if not isinstance(tiny_config, dict) or tiny_config.get("cycle_id") != cycle_id:
         raise ValueError("Tiny merge source cycle checkpoint conflicts with config")
     runtime = source.get("tiny_runtime")
-    if not isinstance(runtime, dict) or runtime.get("merge_id") != merge_id:
+    if not isinstance(runtime, dict):
+        raise ValueError("Tiny coordinator and source merge checkpoints conflict")
+    dispatch_action = tiny_state.get("merge_dispatch", {}).get("action")
+    pre_dispatch = (
+        dispatch_action is None and runtime.get("merge_id") is None
+        and not any(runtime.get(field) for field in (
+            "merge_pending", "merge_ready", "merge_completed",
+            "merge_finalized", "merge_restored", "merge_reconciled",
+        ))
+    )
+    if runtime.get("merge_id") != merge_id and not pre_dispatch:
         raise ValueError("Tiny coordinator and source merge checkpoints conflict")
     parent_id = tiny_config.get("parent_l1_executor_id")
     parent = executors_by_id.get(parent_id)
@@ -379,12 +389,15 @@ def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
         raise ValueError("Tiny merge parent must be an L1 executor")
     pending = parent.get("pending_l1_merge")
     applied = parent.get("applied_tiny_merge_ids", [])
+    if pre_dispatch:
+        if pending is not None or applied:
+            raise ValueError("Tiny pre-dispatch merge state conflicts with parent")
+        return
     if pending is not None:
         expected = {"merge_id": merge_id, "cycle_id": cycle_id, "source_executor_id": source_id}
         if any(pending.get(field) != value for field, value in expected.items()):
             raise ValueError("Tiny parent pending merge checkpoint conflicts")
     elif merge_id not in applied:
-        dispatch_action = tiny_state.get("merge_dispatch", {}).get("action")
         if (dispatch_action is not None
                 and not runtime.get("merge_completed") and not runtime.get("merge_restored")):
             raise ValueError("Tiny parent merge receipt is missing")
