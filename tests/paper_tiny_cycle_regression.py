@@ -1080,3 +1080,172 @@ def test_prepared_but_not_dispatched_restart_preserves_merge_identity(tmp_path):
     assert parent.amount_to_close == Decimal("0.84")
     assert merge_id in parent._applied_tiny_merge_ids
     assert len(restarted.executors) == 2
+
+
+def ready_completed_cycle_handoff(tmp_path):
+    scenario = PaperTinyScenario(tiny_side=TradeType.BUY)
+    controller = scenario.controller
+    controller.recovery_state = "READY"
+    del controller.persist_recovery_snapshots
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "runtime")
+    controller._recovery_coordinator = SimpleNamespace(store=store)
+    controller._recovery_last_snapshots = None
+
+    source = scenario.tiny[TradeType.BUY]
+    scenario.fill(source, "open", amount="0.2", trade_id="handoff-old-entry")
+    scenario.finish_entries()
+    scenario.close_tp(source)
+    assert scenario.step(scenario.now + 1) == []
+    coordinator = controller._tiny_coordinator
+    assert coordinator.state == TinyState.TP_WAIT_REFRESH
+    old_cycle = coordinator.cycle_id
+    next_band = TinyBand(
+        2, "l1-buy-2", "l1-sell-2", Decimal("98"), Decimal("102")
+    )
+    creates = scenario.step(coordinator.cooldown_until, next_band)
+    assert len(creates) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in creates)
+    assert coordinator.state == TinyState.ENTRY_ACTIVE
+    assert coordinator.cycle_id != old_cycle
+    assert all(
+        executor.config.tiny.cycle_id == old_cycle
+        for executor in scenario.executors if executor.config.tiny is not None
+    )
+    return scenario, creates, next_band, old_cycle
+
+
+def test_ready_persist_allows_retired_cycle_before_new_create(tmp_path):
+    scenario, creates, _, old_cycle = ready_completed_cycle_handoff(tmp_path)
+    previous_order_requests = set(scenario.order_requests)
+
+    scenario.execute(creates)
+
+    controller = scenario.controller
+    coordinator = controller._tiny_coordinator
+    assert controller.recovery_state == "READY"
+    new_tiny = [
+        executor for executor in scenario.executors
+        if executor.config.tiny is not None
+        and executor.config.tiny.parent_l1_generation == 2
+    ]
+    assert len(new_tiny) == 2
+    assert all(executor.config.tiny.cycle_id == coordinator.cycle_id for executor in new_tiny)
+    assert set(scenario.order_requests) == previous_order_requests
+
+    # Persist once more after both Create actions so the final mixed-cycle
+    # snapshot contains both new executors without changing production ordering.
+    controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    saved = controller._recovery_coordinator.store.load()
+    saved_tiny = [
+        record for record in saved["executors"]
+        if record["executor_config"].get("tiny") is not None
+    ]
+    assert len(saved_tiny) == 4
+    assert {record["executor_config"]["tiny"]["cycle_id"] for record in saved_tiny} == {
+        old_cycle, coordinator.cycle_id
+    }
+    assert saved["tiny_state"]["state"] == "ENTRY_ACTIVE"
+    assert saved["tiny_state"]["cycle_id"] == coordinator.cycle_id
+
+
+def test_entry_active_crash_without_new_executors_retries_same_band(tmp_path):
+    scenario, _, band, old_cycle = ready_completed_cycle_handoff(tmp_path)
+    controller = scenario.controller
+    coordinator = controller._tiny_coordinator
+    crashed_cycle = coordinator.cycle_id
+    controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    saved = controller._recovery_coordinator.store.load()
+    assert saved["tiny_state"]["state"] == "ENTRY_ACTIVE"
+    assert saved["tiny_state"]["not_before_generation"] == band.generation
+    assert all(
+        record["executor_config"]["tiny"]["cycle_id"] == old_cycle
+        for record in saved["executors"]
+        if record["executor_config"].get("tiny") is not None
+    )
+
+    restarted = PaperTinyScenario(tiny_side=TradeType.BUY, bootstrap=False)
+    restarted.band = band
+    restarted.now = saved["updated_at"]
+    restarted.controller.restore_tiny_state(saved["tiny_state"], saved["executors"])
+    restarted.controller.recovery_state = "READY"
+    restored = restarted.controller._tiny_coordinator
+
+    assert restored.state == TinyState.TP_WAIT_REFRESH
+    assert restored.not_before_generation == band.generation - 1
+    retry = restarted.step(restarted.now, band)
+
+    assert len(retry) == 2
+    assert all(isinstance(action, CreateExecutorAction) for action in retry)
+    assert restored.cycle_id != crashed_cycle
+    assert restored.state == TinyState.ENTRY_ACTIVE
+    restarted.execute(retry)
+    assert len(restarted.executors) == 2
+    assert all(
+        executor.config.tiny.parent_l1_generation == band.generation
+        for executor in restarted.executors
+    )
+
+    # Creation and repeated control are idempotent: exactly two entry requests,
+    # never a duplicate from the crashed, unstarted cycle.
+    for executor in restarted.executors:
+        executor.control_open_order()
+    assert len(restarted.order_requests) == 2
+    for executor in restarted.executors:
+        executor.control_open_order()
+    assert len(restarted.order_requests) == 2
+    assert restarted.controller.recovery_state == "READY"
+
+
+def test_entry_active_restore_does_not_retry_with_unfinished_old_tiny():
+    from tiny_recovery_regression import (
+        mark_payload_as_new_entry_cycle, pre_dispatch_merge_payload,
+    )
+
+    payload = pre_dispatch_merge_payload()
+    payload = mark_payload_as_new_entry_cycle(payload)
+    controller = make_tiny_controller()
+
+    controller.restore_tiny_state(payload["tiny_state"], payload["executors"])
+
+    coordinator = controller._tiny_coordinator
+    assert coordinator.state == TinyState.ENTRY_ACTIVE
+    assert coordinator.not_before_generation == payload["tiny_state"]["generation"]
+
+
+def test_entry_active_crash_restore_still_blocks_untracked_open_orders(tmp_path):
+    from hummingbot.strategy_v2.controllers.recovery_coordinator import RecoveryCoordinator
+
+    scenario, _, _, _ = ready_completed_cycle_handoff(tmp_path)
+    scenario.controller.persist_recovery_snapshots([
+        executor.snapshot_recovery_state() for executor in scenario.executors
+    ])
+    store = scenario.controller._recovery_coordinator.store
+    saved = store.load()
+
+    async def fetch_snapshot(order_id):
+        for record in saved["executors"]:
+            snapshots = snapshots_for(record)
+            if order_id in snapshots:
+                return snapshots[order_id]
+        raise AssertionError(order_id)
+
+    adapter = MagicMock()
+    adapter.fetch_order_snapshot = AsyncMock(side_effect=fetch_snapshot)
+    adapter.fetch_open_order_ids = AsyncMock(return_value={"untracked-open-order"})
+    restarted = PaperTinyScenario(tiny_side=TradeType.BUY, bootstrap=False)
+    restarted.controller._recovery_coordinator = RecoveryCoordinator(
+        store, lambda: adapter, ExecutorRuntimeRestorer
+    )
+    restarted.controller._recovery_actions = []
+    restarted.controller.recovery_state = "RECONCILING"
+
+    asyncio.run(restarted.controller._prepare_recovery_actions())
+
+    assert restarted.controller.recovery_state == "BLOCKED"
+    assert restarted.controller._recovery_pending == {}
+    assert restarted.controller._recovery_actions == []
+    assert restarted.order_requests == {}

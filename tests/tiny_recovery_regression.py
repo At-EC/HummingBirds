@@ -771,3 +771,49 @@ def test_tiny_only_empty_executor_payload_becomes_ready_with_restored_state():
     assert controller._tiny_coordinator.cycle_id == "tiny-1"
     assert controller._tiny_coordinator.generation == 4
     assert controller._tiny_coordinator.applied_merge_ids == {"merge-1"}
+
+
+def mark_payload_as_new_entry_cycle(payload, new_cycle="new-cycle"):
+    payload["tiny_state"].update({
+        "state": "ENTRY_ACTIVE",
+        "cycle_id": new_cycle,
+        "generation": 3,
+        "not_before_generation": 3,
+        "merge_id": None,
+        "merge_source_executor_id": None,
+        "merge_dispatch": {"action": None, "finalize": None, "restore": None},
+    })
+    return payload
+
+
+def test_new_entry_cycle_allows_finalized_old_merge_record():
+    payload, source, target = merge_recovery_payload()
+    assert source.finalize_tiny_merge("tiny-1", "merge-1", target)
+    payload["executors"][0] = namespace_order_ids(source.snapshot_recovery_state(), "source")
+    mark_payload_as_new_entry_cycle(payload)
+
+    validate_recovery_payload(payload)
+
+
+@pytest.mark.parametrize("unfinished", [
+    "active_tp", "entry_not_finished", "finalized_but_active_tp",
+    "merge_not_finalized",
+])
+def test_new_entry_cycle_still_blocks_unfinished_old_tiny(unfinished):
+    payload = (merge_recovery_payload()[0] if unfinished == "merge_not_finalized"
+               else pre_dispatch_merge_payload())
+    source = payload["executors"][0]
+    if unfinished == "entry_not_finished":
+        source["take_profit_order"] = None
+        source["close_order"] = None
+        source["tiny_runtime"]["entry_finished"] = False
+        source["tiny_runtime"]["entry_terminal"] = False
+    elif unfinished == "finalized_but_active_tp":
+        source["tiny_runtime"].update({
+            "merge_pending": False, "merge_ready": False,
+            "merge_finalized": True, "merge_restored": False,
+        })
+    mark_payload_as_new_entry_cycle(payload)
+
+    with pytest.raises(ValueError, match="cycle"):
+        validate_recovery_payload(payload)

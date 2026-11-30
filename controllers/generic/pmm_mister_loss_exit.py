@@ -14,6 +14,7 @@ from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
 from hummingbot.strategy_v2.controllers.executor_recovery import (
     ExecutorRecoveryStore,
     is_undispatched_merge_action_checkpoint,
+    is_unstarted_entry_cycle_checkpoint,
     is_unstarted_merge_checkpoint,
 )
 from hummingbot.strategy_v2.controllers.loss_exit_recovery import LossExitRecoveryStore
@@ -244,12 +245,17 @@ class PMMisterLossExit(_pmm_mister.PMMister):
             return
         coordinator.restore(data)
         dispatch = data.get("merge_dispatch", {})
-        checkpoint = {"tiny_state": data, "executors": executor_records or []}
+        checkpoint = {"tiny_state": data, "executors": executor_records}
         if is_unstarted_merge_checkpoint(checkpoint):
             # Only a fully proven no-side-effect checkpoint may restart merge evaluation.
             coordinator.state = TinyState.TP_ACTIVE
             coordinator.merge_id = None
             coordinator.merge_source_executor_id = None
+        if is_unstarted_entry_cycle_checkpoint(checkpoint):
+            # Unexpected exchange orders are reconciled before this restore hook.
+            # Only the proven pre-Create window may retry the same L1 generation.
+            coordinator.state = TinyState.TP_WAIT_REFRESH
+            coordinator.not_before_generation = max(0, coordinator.generation - 1)
         self._tiny_merge_action_sent = dispatch.get("action")
         self._tiny_merge_finalize_sent = dispatch.get("finalize")
         self._tiny_merge_restore_sent = dispatch.get("restore")

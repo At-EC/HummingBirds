@@ -496,6 +496,76 @@ def _validate_current_merge(payload: dict, executors_by_id: dict) -> None:
             raise ValueError("Tiny merge base/quote conservation failed")
 
 
+def is_retired_tiny_executor(record: dict) -> bool:
+    """Require terminal evidence before treating a previous-cycle Tiny as history."""
+    config = record.get("executor_config")
+    runtime = record.get("tiny_runtime")
+    if not isinstance(config, dict) or not isinstance(runtime, dict):
+        return False
+    tiny = config.get("tiny")
+    if (not isinstance(tiny, dict) or not tiny.get("cycle_id")
+            or runtime.get("cycle_id") != tiny.get("cycle_id")
+            or runtime.get("reconciliation_required")
+            or record.get("tiny_merge_reconciliation_required")
+            or runtime.get("merge_pending") or runtime.get("merge_ready")
+            or runtime.get("merge_restored")):
+        return False
+    # A finalized merge proves the source retired even if its historical entry
+    # remained partially filled; no unfinished exit order is ever acceptable.
+    exit_orders = [record.get("take_profit_order"), record.get("close_order")]
+    exit_orders.extend(record.get("loss_exit_orders", []))
+    if any(
+        order is not None and order.get("status") not in {"FILLED", "CANCELED", "FAILED"}
+        for order in exit_orders
+    ):
+        return False
+    if runtime.get("merge_finalized"):
+        return True
+    if (not runtime.get("entry_finished") or not runtime.get("entry_terminal")
+            or runtime.get("merge_completed")):
+        return False
+    open_order = record.get("open_order")
+    if (open_order is not None
+            and open_order.get("status") not in {"FILLED", "CANCELED", "FAILED"}):
+        return False
+    filled = _decimal(runtime.get("filled_amount", 0), "Tiny filled amount")
+    current_orders = [record.get(field) for field in ("open_order", "take_profit_order", "close_order")]
+    if filled == 0:
+        return all(order is None for order in current_orders)
+    take_profit = record.get("take_profit_order")
+    return (
+        filled > 0 and take_profit is not None
+        and take_profit.get("status") == "FILLED" and record.get("close_order") is None
+    )
+
+
+def is_unstarted_entry_cycle_checkpoint(payload: dict) -> bool:
+    """Recognize a crash after ENTRY_ACTIVE but before any current-cycle executor."""
+    tiny_state = payload.get("tiny_state")
+    if not isinstance(tiny_state, dict) or tiny_state.get("state") != "ENTRY_ACTIVE":
+        return False
+    cycle_id = tiny_state.get("cycle_id")
+    generation = tiny_state.get("generation")
+    dispatch = tiny_state.get("merge_dispatch", {})
+    records = payload.get("executors")
+    if (not cycle_id or generation != tiny_state.get("not_before_generation")
+            or not isinstance(dispatch, dict) or not isinstance(records, list)
+            or any(dispatch.get(field) is not None
+                   for field in ("action", "finalize", "restore"))):
+        return False
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("executor_config"), dict):
+            return False
+        tiny = record["executor_config"].get("tiny")
+        if tiny is None:
+            continue
+        if not isinstance(tiny, dict) or not tiny.get("cycle_id"):
+            return False
+        if tiny["cycle_id"] == cycle_id or not is_retired_tiny_executor(record):
+            return False
+    return True
+
+
 def validate_recovery_payload(payload: dict) -> None:
     if not isinstance(payload, dict):
         raise ValueError("recovery payload must be an object")
@@ -556,7 +626,12 @@ def validate_recovery_payload(payload: dict) -> None:
                 raise ValueError("Tiny executor config cycle is required")
             _generation(tiny_config.get("parent_l1_generation", 0), "Tiny config generation")
             if tiny_state is not None and tiny_state.get("cycle_id") != tiny_config.get("cycle_id"):
-                raise ValueError("Tiny runtime cycle and config/coordinator cycle differ")
+                retired_handoff = (
+                    tiny_state.get("state") == "ENTRY_ACTIVE"
+                    and is_retired_tiny_executor(executor)
+                )
+                if not retired_handoff:
+                    raise ValueError("Tiny runtime cycle and config/coordinator cycle differ")
         _validate_tiny_history(executor, seen_order_ids)
         _validate_lots(executor)
         pending = executor.get("pending_l1_merge")
