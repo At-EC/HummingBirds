@@ -70,8 +70,9 @@ class PaperTinyScenario:
             min_order_amount_quote="0",
         ))
         self.controller.market_data_provider.time.side_effect = lambda: self.now
-        # PENDING makes the real persistence method a no-op; the harness owns snapshots explicitly.
-        self.controller.recovery_state = "PENDING"
+        # Ordinary lifecycle scenarios run outside recovery; the harness owns snapshots explicitly.
+        self.controller.recovery_state = "DISABLED"
+        self.controller.persist_recovery_snapshots = MagicMock()
         self.controller._recovery_pending = {}
 
         self.strategy = MagicMock(spec=StrategyV2Base)
@@ -693,3 +694,56 @@ def test_real_binance_cancelled_tiny_tp_remains_position_hold():
     assert executor.status == RunnableStatus.SHUTTING_DOWN
     assert executor._failed_orders == []
     executor._strategy.sell.assert_not_called()
+
+
+def test_paper_started_executor_stays_blocked_until_all_recoveries_succeed():
+    _, first_record, first_snapshots = paper_restore_case(
+        open_status="CANCELED", open_filled="0"
+    )
+    _, second_record, second_snapshots = paper_restore_case(
+        open_status="CANCELED", open_filled="0"
+    )
+    first_record["executor_id"] = "paper-first"
+    first_record["executor_config"]["id"] = "paper-first"
+    second_record["executor_config"]["id"] = "paper-second"
+    # The real restorer rejects the second executor after the first has already started.
+    second_record["executor_id"] = "paper-second-mismatch"
+
+    scenario = PaperTinyScenario(bootstrap=False)
+    controller = scenario.controller
+    controller.recovery_state = "RESTORING"
+    controller._recovery_pending = {
+        "paper-first": {"record": first_record, "snapshots": first_snapshots},
+        "paper-second": {"record": second_record, "snapshots": second_snapshots},
+    }
+    actions = [
+        CreateExecutorAction(
+            controller_id="bot-a",
+            executor_config=PositionExecutorConfig(**record["executor_config"]),
+        )
+        for record in (first_record, second_record)
+    ]
+
+    scenario.execute(actions)
+
+    assert controller.recovery_state == "BLOCKED"
+    assert len(scenario.executors) == 1
+    started = scenario.executors[0]
+    assert started.config.id == "paper-first"
+    assert started.status == RunnableStatus.RUNNING
+    assert started._open_order is None
+    scenario.strategy.buy.reset_mock()
+    scenario.strategy.sell.reset_mock()
+
+    asyncio.run(started.control_task())
+
+    scenario.strategy.buy.assert_not_called()
+    scenario.strategy.sell.assert_not_called()
+    assert started._open_order is None
+
+    controller.recovery_state = "READY"
+    asyncio.run(started.control_task())
+
+    scenario.strategy.buy.assert_called_once()
+    scenario.strategy.sell.assert_not_called()
+    assert started._open_order is not None

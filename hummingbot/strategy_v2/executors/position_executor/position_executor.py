@@ -632,6 +632,12 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        if self._is_paper_trade():
+            controllers = getattr(self._strategy, "controllers", {})
+            controller = controllers.get(self.config.controller_id)
+            if (controller is not None
+                    and getattr(controller, "recovery_state", "READY") not in ("READY", "DISABLED")):
+                return
         if self.status == RunnableStatus.RUNNING:
             self.control_open_order()
             self.control_barriers()
