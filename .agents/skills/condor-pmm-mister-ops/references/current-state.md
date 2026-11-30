@@ -1,12 +1,12 @@
 # 当前项目状态
 
-最近验证：2026-11-28（服务器 UTC）。以下是带时间戳的快照；执行新任务时必须重新验证运行状态、订单和部署文件。
+最近验证：2026-11-30（服务器 UTC）。以下是带时间戳的快照；执行新任务时必须重新验证运行状态、订单和部署文件。
 
 ## 仓库
 
 - 远程仓库：`https://github.com/At-EC/HummingBirds.git`
 - 当前功能分支：`feat/keep-open-orders-recovery`
-- 最近验证的策略修复提交：`784ef79 fix: clear resolved loss exit recovery records`
+- 最近验证的策略修复提交：`4a9a6c3 fix: reject unsupported Paper LIMIT_MAKER orders`
 - 近期恢复提交：`8d73efb`（TP 快照去重）、`26d24da`（完成退出释放锁）
 - Condor 状态发布提交：`12d05cd feat: publish recovery state to Condor`
 - Condor API 服务器本地提交：`2ee1a45 fix: surface blocked order recovery in bot status`（未宣称已推送其上游仓库）
@@ -71,12 +71,13 @@
 - 当前恢复首版只支持 Binance 现货和本 Controller，不支持跨实例订单去重。
 - 当前状态文件不保存实时订单清单。需要订单信息时重新查询交易所并保存带时间戳的本地快照。
 - 服务器开发目录有既存修改，不得直接整目录覆盖或用 `git reset --hard` 清理。
-- 2026-11-29 L1 Tiny 已完成八项实现任务、逐任务审查和全分支最终审查，最终结论 Ready to merge: Yes，无剩余 Critical/Important/Minor 代码发现。最终代码提交 `8cf3b4c`；默认 `tiny_enabled=false`，未启用实盘、未重启 Bot。
-- Tiny 验证使用从当前提交归档源码构建的 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-dev-8cf3b4c`，显式运行全部测试文件为 312 passed。旧 `v2.17.0-tiny-dev` 标签曾停留在 `73a2280`，不得用于最终验证。
-- 执行过程中修复了迟到成交、取消后才更新 TP、DUAL_EXIT 选边、预算隔离、部分成交风险、合并拒绝/回退、两阶段恢复和旧快照成交历史问题。任何缺少完整历史标记的旧 Tiny 快照均 BLOCK，不猜测历史成交。
-- 当前证据为确定性 Paper 事件和隔离镜像测试，不是实际 `binance_paper_trade` 市场成交验证。真实 Paper、实盘参数和启用均需后续单独完成。
-- Tiny 规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，实施计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。
-- Tiny 功能已快进合并到本地 main；合并结果使用独立镜像重新构建并验证 312 passed。PR #1 `https://github.com/At-EC/HummingBirds/pull/1` 已更新完整范围与验证记录，继续保留 Draft，等待真实 Paper 验证；工作区和功能分支均保留，未启用实盘 Tiny。
+- L1 Tiny 已完成八项实现任务、逐任务审查和全分支最终审查；随后修复 YAML 订单类型解析（`bc79ad6`）及 Paper 订单类型防护（`4a9a6c3`）。默认 `tiny_enabled=false`，未启用实盘、未改动实盘 Bot。
+- 最终验证镜像为 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-4a9a6c3`，从 `4a9a6c3` 归档构建，显式全部测试文件 326 passed、6 条既有弃用警告。旧 `tiny-dev` 标签不得作为当前验证依据。
+- 真实 `binance_paper_trade` 已使用 Binance 公共 ZEC-USDT 行情验证：Tiny 成交、另一侧撤单终态、按实际成交创建 TP、TP 成交、60 秒冷却与新 L1 代次共同门控、下一轮 Tiny 重建，以及普通 L1 成交/TP。TP 开放期间不会重建 Tiny。
+- Paper 卡单的根因是 `LIMIT_MAKER` 不进入 Paper 模拟订单簿，而非 Tiny 终态变量本身。当前配置防护只拦截实际使用的 Paper LIMIT_MAKER；无 TP、Tiny 关闭和非 Paper 配置保持兼容。
+- 2026-11-30 的优雅停止市价收尾属于旧进程 shutdown；不是恢复过程。恢复开关未设置时 Paper 为 DISABLED；设置后崩溃重启会因不支持 Paper 适配器而安全 BLOCK，新增订单为 0。Paper 完整恢复和自然 Tiny→L1 合并仍未验证，不能宣称 Paper 全部验收通过。
+- 隔离实例 `pmm-tiny-paper-v1`、`pmm-tiny-paper-v2` 最终均停止，日志与数据卷保留；临时诊断挂载和 MQTT 在新实例中已移除/禁用。
+- Tiny 规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，实施计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。PR #1 继续保持 Draft，工作区和功能分支保留；任何实盘启用都需要后续单独授权。
 
 ## 常用入口
 

@@ -190,3 +190,13 @@
 - 验证：从本地 main 合并结果归档源码并构建 `v2.17.0-tiny-main-5be7a66`，显式全文件测试 312 passed；随后仅更新文档记忆。
 - 提交与部署：本地 main 已合并，远程功能分支和 PR 已更新；未推送 main，未启用实盘或重启 Bot。
 - 遗留问题：PR 保持 Draft，等待真实 binance_paper_trade 验证和后续启用决策。
+
+
+## 2026-11-30：真实 Paper 验证与 LIMIT_MAKER 根因修复
+
+- 用户目标：在独立 `binance_paper_trade` 实例中使用真实公共行情验证 Tiny 与 L1 的下单、成交、TP、冷却和恢复，不启用实盘 Tiny。
+- 实际改动：提交 `4a9a6c3` 为 Paper 配置增加订单类型防护，实际使用的 `LIMIT_MAKER` 会明确报错并要求改用 `LIMIT`；无 TP、Tiny 关闭和非 Paper 场景保持兼容。同步修正示例和测试夹具。新 Paper 实例使用 LIMIT、独立余额和禁用 MQTT 的配置，不带临时诊断挂载。
+- 新发现：Hummingbot 2.17.0 的 PaperTradeExchange 只把 MARKET/LIMIT 放入模拟订单簿；LIMIT_MAKER 虽发 Created，但价格为 0、撤单无终态，导致 L1 和 Tiny 都卡住。Paper 恢复开关未设置时状态为 DISABLED；打开后当前适配器会明确 BLOCK，因为仅支持真实 Binance。
+- 验证：新防护严格先 RED 后 GREEN，独立复审最终 Ready to merge: Yes；从 `4a9a6c3` 归档构建镜像并显式运行全部测试文件，326 passed、6 条既有弃用警告。真实 Paper 在 03:04:10 UTC 出现 Tiny SELL 成交并创建 BUY TP，03:06:00 TP 成交，03:07:01 冷却结束且新 L1 代次到来后重建 Tiny 对，03:07:06 再次成交；开放 TP 期间不重建 Tiny。03:08:06 也观察到普通 L1 SELL 成交和 TP。优雅停止的市价收尾发生在旧进程 shutdown，不是恢复过程。打开恢复开关后模拟崩溃重启，日志明确 BLOCK 且新增订单为 0。
+- 提交与部署：镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-tiny-paper-4a9a6c3` 仅用于隔离 Paper；`pmm-tiny-paper-v1` 和 `pmm-tiny-paper-v2` 最终均停止，日志和六个配置/数据/日志卷保留。实盘容器和配置未改。
+- 遗留问题：真实 Paper 尚未自然触发 Tiny→L1 合并；Paper 没有完整恢复适配器，只能验证安全 BLOCK，不能宣称恢复验收通过。PR 继续保持 Draft，不启用实盘 Tiny。
