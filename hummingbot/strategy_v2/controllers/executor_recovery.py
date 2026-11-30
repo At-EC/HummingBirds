@@ -207,6 +207,20 @@ def _validate_fill_ledger(order: dict, *, historical: bool = False):
         amount_total += amount
         quote_total += quote
     if historical:
+        baseline = order.get("aggregate_baseline")
+        if baseline is not None:
+            if not isinstance(baseline, dict):
+                raise ValueError("aggregate baseline must be an object")
+            baseline_trade_ids = set(_string_list(
+                baseline.get("trade_ids", []), "aggregate baseline trade_ids"
+            ))
+            overlap = seen_trade_ids & baseline_trade_ids
+            if overlap:
+                raise ValueError("Tiny historical detailed and baseline trade IDs overlap")
+            amount_total += _decimal(baseline.get("filled_base"), "aggregate baseline filled_base")
+            quote_total += _decimal(baseline.get("filled_quote"), "aggregate baseline filled_quote")
+            fee_total += _decimal(baseline.get("fees_quote"), "aggregate baseline fees_quote")
+            seen_trade_ids.update(baseline_trade_ids)
         if amount_total != _decimal(order.get("filled_amount"), "historical filled amount"):
             raise ValueError("Tiny historical fill base conservation failed")
         if quote_total != _decimal(order.get("executed_amount_quote"), "historical quote"):

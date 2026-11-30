@@ -1,13 +1,18 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+from hummingbot.connector.exchange.paper_trade.paper_order_recovery import PaperOrderRecoveryAdapter
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.strategy_v2.controllers.executor_recovery import ExecutorRecoveryStore
+from hummingbot.strategy_v2.controllers.executor_recovery import (
+    ExecutorRecoveryStore,
+    validate_recovery_payload,
+)
 from hummingbot.strategy_v2.controllers.recovery_coordinator import RecoveryCoordinator
 from hummingbot.strategy_v2.executors.position_executor.recovery import ExecutorRuntimeRestorer
 from tiny_executor_regression import cancel_entry
@@ -142,3 +147,78 @@ def test_wave_4_legacy_aggregate_baseline_combines_only_new_detailed_fills():
     replacement = restored._strategy.sell.call_args_list[-1].args
     assert replacement[2] == Decimal("0.3")
     assert replacement[4] == Decimal("100.1")
+
+
+async def test_wave_4_paper_aggregate_tp_history_survives_repeated_restart(tmp_path):
+    original = make_tiny_with_tp(tp_price="100.100")
+    cancel_entry(original)
+    fee = AddedToCostTradeFee(percent=Decimal("0.001"))
+    fill_order(
+        original, "tp-order", "0.2", "100.1", "legacy-fill", TradeType.SELL, trade_fee=fee
+    )
+    record = original.snapshot_recovery_state()
+    record["take_profit_order"]["fees_quote"] = str(
+        original._take_profit_limit_order.cum_fees_quote
+    )
+    record = strip_to_legacy(record, preserve_fees=True, keep_marker=True)
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "store")
+    store.save(payload_for(record))
+
+    db_path = tmp_path / "paper.sqlite"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE OrderStatus (order_id TEXT, status TEXT, timestamp REAL)")
+        connection.execute("CREATE TABLE TradeFill (order_id TEXT, exchange_trade_id TEXT)")
+        connection.executemany(
+            "INSERT INTO OrderStatus (order_id, status, timestamp) VALUES (?, ?, ?)",
+            [("tp-order", "SellOrderCreated", 1000), ("tp-order", "OrderFilled", 1001)],
+        )
+        connection.execute(
+            "INSERT INTO TradeFill (order_id, exchange_trade_id) VALUES (?, ?)",
+            ("tp-order", "legacy-fill"),
+        )
+    adapter = PaperOrderRecoveryAdapter(store.load(), db_path)
+    snapshot = await adapter.fetch_order_snapshot("tp-order")
+    assert snapshot.status == "CANCELED"
+    assert snapshot.filled_amount == Decimal("0.2")
+
+    restored = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(
+        restored, store.load()["executors"][0], {"tp-order": snapshot}
+    )
+
+    expected_totals = (Decimal("0.2"), Decimal("20.02"), Decimal("0.02002"))
+    assert restored._current_l1_exit_totals(
+        fill_events=restored._tiny_exit_fill_events
+    ) == expected_totals
+    assert restored.amount_to_close == Decimal("0.4")
+    baseline = restored._tiny_exit_aggregate_baselines["tp-order"]
+    assert baseline["trade_ids"] == {"legacy-fill"}
+
+    second_record = ExecutorRuntimeRestorer.snapshot(restored)
+    second_payload = payload_for(second_record)
+    validate_recovery_payload(second_payload)
+    store.save(second_payload)
+
+    history = second_record["tiny_historical_exit_orders"][0]
+    assert history["fills"] == []
+    assert history["filled_amount"] == "0.2"
+    assert history["executed_amount_quote"] == "20.02"
+    assert history["fees_quote"] == "0.02002"
+    assert history["aggregate_baseline"] == {
+        "filled_base": "0.2",
+        "filled_quote": "20.02",
+        "fees_quote": "0.02002",
+        "trade_ids": ["legacy-fill"],
+    }
+
+    restarted = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(restarted, store.load()["executors"][0], {})
+    assert restarted._current_l1_exit_totals(
+        fill_events=restarted._tiny_exit_fill_events
+    ) == expected_totals
+    assert restarted.amount_to_close == Decimal("0.4")
+
+    third_record = ExecutorRuntimeRestorer.snapshot(restarted)
+    assert third_record["tiny_historical_exit_orders"] == second_record["tiny_historical_exit_orders"]
+    validate_recovery_payload(payload_for(third_record))
+    store.save(payload_for(third_record))

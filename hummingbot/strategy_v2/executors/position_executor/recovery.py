@@ -169,12 +169,20 @@ class ExecutorRuntimeRestorer:
                 continue
             record = cls._snapshot_order(tracked, include_fills=True)
             cls._append_tiny_exit_events(record, executor)
+            cls._attach_tiny_aggregate_baseline(record, executor)
             if not record["fills"] and Decimal(record["filled_amount"]) == 0:
                 continue
             record["record_kind"] = "tiny_historical_exit"
-            record["fees_quote"] = str(sum(
+            baseline = record.get("aggregate_baseline")
+            baseline_trade_ids = set(baseline["trade_ids"]) if baseline is not None else set()
+            record["fills"] = [
+                fill for fill in record["fills"] if fill["trade_id"] not in baseline_trade_ids
+            ]
+            detailed_fees = sum(
                 (Decimal(fill["fee_quote"]) for fill in record["fills"]), Decimal("0")
-            ))
+            )
+            baseline_fees = Decimal(baseline["fees_quote"]) if baseline is not None else Decimal("0")
+            record["fees_quote"] = str(detailed_fees + baseline_fees)
             history.append(record)
         return history
 
