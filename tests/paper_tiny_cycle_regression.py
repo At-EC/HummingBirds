@@ -45,6 +45,10 @@ class PaperTinyScenario:
         self.order_sequence = 0
         self.order_requests = {}
         self.controller = make_tiny_controller(make_tiny_config(
+            connector_name="binance_paper_trade",
+            open_order_type=OrderType.LIMIT,
+            take_profit_order_type=OrderType.LIMIT,
+            tiny_order_type=OrderType.LIMIT,
             tiny_enabled=tiny_enabled,
             tiny_buy_amount_quote="100",
             tiny_sell_amount_quote="100",
@@ -307,7 +311,7 @@ def test_paper_tiny_buy_tp_waits_for_new_generation_and_cooldown():
     tp_request = scenario.order_requests[tp_id]
     assert tp_request["amount"] == Decimal("0.2")
     assert tp_request["price"] == Decimal("99.9") * Decimal("1.004")
-    assert tp_request["order_type"] == OrderType.LIMIT_MAKER
+    assert tp_request["order_type"] == OrderType.LIMIT
     assert scenario.step(scenario.now + 1) == []
     assert scenario.controller._tiny_coordinator.state == TinyState.TP_ACTIVE
 

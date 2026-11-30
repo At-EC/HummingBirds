@@ -15,6 +15,8 @@ def make_config(**overrides):
         "controller_type": "generic",
         "connector_name": "binance_paper_trade",
         "trading_pair": "BTC-USDT",
+        "open_order_type": OrderType.LIMIT,
+        "take_profit_order_type": OrderType.LIMIT,
     }
     values.update(overrides)
     return PMMisterLossExitConfig(**values)

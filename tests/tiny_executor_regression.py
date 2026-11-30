@@ -392,6 +392,10 @@ from order_budget_controller_regression import make_config, make_controller
 
 def make_tiny_config(**overrides):
     values = {
+        "connector_name": "binance",
+        "open_order_type": OrderType.LIMIT_MAKER,
+        "take_profit_order_type": OrderType.LIMIT_MAKER,
+        "tiny_order_type": OrderType.LIMIT_MAKER,
         "tiny_enabled": True,
         "buy_spreads": [0.0028],
         "sell_spreads": [0.0028],

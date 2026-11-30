@@ -87,6 +87,26 @@ class PMMisterLossExitConfig(_pmm_mister.PMMisterConfig):
         return Decimal(str(value))
 
     @model_validator(mode="after")
+    def validate_paper_order_types(self):
+        if not self.connector_name.endswith("_paper_trade"):
+            return self
+        field_names = ["open_order_type"]
+        if self.take_profit is not None:
+            field_names.append("take_profit_order_type")
+        if self.tiny_enabled:
+            field_names.append("tiny_order_type")
+        unsupported = [
+            field_name for field_name in field_names
+            if getattr(self, field_name) == OrderType.LIMIT_MAKER
+        ]
+        if unsupported:
+            fields = ", ".join(unsupported)
+            raise ValueError(
+                f"{fields}: PaperTradeExchange does not support LIMIT_MAKER; use LIMIT"
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_loss_exit(self):
         if self.loss_exit_trigger_pct is None:
             return self

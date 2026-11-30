@@ -14,6 +14,7 @@ def test_tiny_defaults_disabled_and_prices_stay_inside_l1():
     assert config.tiny_order_type == OrderType.LIMIT_MAKER
 
     enabled = make_config(
+        connector_name="binance",
         tiny_enabled=True,
         buy_spreads=[0.0028], sell_spreads=[0.0028],
         tiny_buy_spread="0.001", tiny_sell_spread="0.001",
@@ -28,6 +29,7 @@ def test_tiny_spread_must_be_strictly_inside_l1():
         make_config(
             tiny_enabled=True,
             buy_spreads=[0.001], tiny_buy_spread="0.001",
+            tiny_order_type=OrderType.LIMIT,
         )
 
 
