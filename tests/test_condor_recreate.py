@@ -369,7 +369,7 @@ def test_bootstrap_streams_worker_before_any_stop(monkeypatch):
 
 
 
-def test_keep_stop_falls_back_to_sigusr2_when_cli_is_unavailable(monkeypatch):
+def test_keep_stop_falls_back_to_sigkill_for_legacy_quickstart(monkeypatch):
     from scripts import condor_recreate
     calls = []
     states = iter([True, True, False])
@@ -384,4 +384,43 @@ def test_keep_stop_falls_back_to_sigusr2_when_cli_is_unavailable(monkeypatch):
 
     monkeypatch.setattr(condor_recreate, "docker", fake_docker)
     condor_recreate.stop_keep_open_orders("demo")
-    assert ("kill", "--signal=SIGUSR2", "demo") in calls
+    assert ("kill", "--signal", "KILL", "demo") in calls
+    assert ("kill", "--signal=SIGUSR2", "demo") not in calls
+    assert calls[-1] == ("inspect", "demo")
+
+
+def test_legacy_quickstart_sigkill_still_running_blocks_recreate(monkeypatch):
+    import pytest
+    from scripts import condor_recreate
+
+    calls = []
+    bootstraps = []
+    inspect = make_inspect()
+    inspect["State"] = {"Running": True}
+    times = iter([0.0, 0.0, 61.0])
+
+    def fake_docker(*args):
+        calls.append(args)
+        if args[0] == "inspect":
+            return json.dumps([inspect])
+        if args[0] == "exec":
+            raise subprocess.CalledProcessError(2, args, stderr="no bot has been started")
+        return ""
+
+    monkeypatch.setattr(condor_recreate, "docker", fake_docker)
+    monkeypatch.setattr(condor_recreate, "recovery_supported", lambda _: True)
+    monkeypatch.setattr(condor_recreate, "image_supports_recovery", lambda _: True)
+    monkeypatch.setattr(
+        condor_recreate, "bootstrap_open_orders",
+        lambda *args: bootstraps.append(args),
+    )
+    monkeypatch.setattr(condor_recreate.time, "time", lambda: next(times))
+    monkeypatch.setattr(condor_recreate.time, "sleep", lambda _: None)
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        main(["--container", "demo", "--keep-open-orders", "--yes", "--live"])
+
+    assert error.value.returncode == 2
+    assert bootstraps == [("demo", None, None)]
+    assert ("kill", "--signal", "KILL", "demo") in calls
+    assert all(call[0] not in {"rm", "run"} for call in calls)

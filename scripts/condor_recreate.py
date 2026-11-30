@@ -76,7 +76,10 @@ def stop_keep_open_orders(container_name):
         )
     except subprocess.CalledProcessError as error:
         if error.returncode == 2:
-            docker("kill", "--signal=SIGUSR2", container_name)
+            # Legacy quickstart lacks new CLI bot metadata, so hbot reports
+            # "no bot has been started". Adoption is already complete; SIGKILL
+            # bypasses application shutdown and therefore cannot cancel orders.
+            docker("kill", "--signal", "KILL", container_name)
             deadline = time.time() + 60
             while time.time() < deadline:
                 state = json.loads(docker("inspect", container_name))[0]["State"]
