@@ -1,10 +1,12 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+from hummingbot.connector.exchange.paper_trade.paper_order_recovery import PaperOrderRecoveryAdapter
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.strategy_v2.controllers.executor_recovery import (
@@ -174,5 +176,74 @@ def test_wave_5_late_baseline_fill_snapshot_conserves_totals_across_saves(tmp_pa
 
     second_record = ExecutorRuntimeRestorer.snapshot(restarted)
     assert second_record["tiny_historical_exit_orders"] == saved_record["tiny_historical_exit_orders"]
+    validate_recovery_payload(payload_for(second_record))
+    store.save(payload_for(second_record))
+
+
+async def test_wave_5_current_tp_late_baseline_fill_uses_shared_conservation(tmp_path):
+    original = make_tiny_with_tp(tp_price="100.100")
+    cancel_entry(original)
+    fee = AddedToCostTradeFee(percent=Decimal("0.001"))
+    fill_order(original, "tp-order", "0.2", "100.1", "legacy-fill", TradeType.SELL, trade_fee=fee)
+    record = strip_to_legacy(original.snapshot_recovery_state(), preserve_fees=True, keep_marker=True)
+    record["take_profit_order"]["fees_quote"] = "0.02002"
+    restored = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(restored, record, snapshots_for(record))
+
+    # The baseline trade arrives later as details while the current TP remains active.
+    fill_order(restored, "tp-order", "0.2", "100.1", "legacy-fill", TradeType.SELL, trade_fee=fee)
+    assert restored._take_profit_limit_order is not None
+    expected = (Decimal("0.2"), Decimal("20.02"), Decimal("0.02002"))
+    assert restored._current_l1_exit_totals(
+        fill_events=restored._tiny_exit_fill_events
+    ) == expected
+    assert restored.amount_to_close == Decimal("0.4")
+
+    current_record = ExecutorRuntimeRestorer.snapshot(restored)
+    store = ExecutorRecoveryStore("bot-a", tmp_path / "store")
+    store.save(payload_for(current_record))
+    db_path = tmp_path / "paper.sqlite"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE OrderStatus (order_id TEXT, status TEXT, timestamp REAL)")
+        connection.execute("CREATE TABLE TradeFill (order_id TEXT, exchange_trade_id TEXT)")
+        connection.executemany(
+            "INSERT INTO OrderStatus (order_id, status, timestamp) VALUES (?, ?, ?)",
+            [("tp-order", "SellOrderCreated", 1000), ("tp-order", "OrderFilled", 1001)],
+        )
+        connection.execute(
+            "INSERT INTO TradeFill (order_id, exchange_trade_id) VALUES (?, ?)",
+            ("tp-order", "legacy-fill"),
+        )
+    adapter = PaperOrderRecoveryAdapter(store.load(), db_path)
+    snapshot = await adapter.fetch_order_snapshot("tp-order")
+
+    restarted = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(restarted, store.load()["executors"][0], {"tp-order": snapshot})
+
+    current_tp = current_record["take_profit_order"]
+    assert current_tp["original_amount"] == "0.6"
+    assert current_tp["filled_amount"] == "0.2"
+    assert current_tp["executed_amount_quote"] == "20.02"
+    assert current_tp["fees_quote"] == "0.02002"
+    assert current_tp["fills"] == []
+    assert current_tp["fill_checkpoint"]["trade_ids"] == ["legacy-fill"]
+    assert current_tp["aggregate_baseline"]["trade_ids"] == ["legacy-fill"]
+    assert restarted.amount_to_close == Decimal("0.4")
+
+    saved_record = ExecutorRuntimeRestorer.snapshot(restarted)
+    validate_recovery_payload(payload_for(saved_record))
+    store.save(payload_for(saved_record))
+    history = saved_record["tiny_historical_exit_orders"]
+    assert len(history) == 1
+    assert history[0]["filled_amount"] == "0.2"
+    assert history[0]["executed_amount_quote"] == "20.02"
+    assert history[0]["fees_quote"] == "0.02002"
+    assert history[0]["fill_checkpoint"]["trade_ids"] == ["legacy-fill"]
+
+    second_restart = restored_tiny(original)
+    ExecutorRuntimeRestorer.restore(second_restart, store.load()["executors"][0], {})
+    assert second_restart.amount_to_close == Decimal("0.4")
+    second_record = ExecutorRuntimeRestorer.snapshot(second_restart)
+    assert second_record["tiny_historical_exit_orders"] == history
     validate_recovery_payload(payload_for(second_record))
     store.save(payload_for(second_record))

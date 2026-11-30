@@ -161,6 +161,39 @@ class ExecutorRuntimeRestorer:
             }
 
     @classmethod
+    def _normalize_tiny_exit_record(cls, record, executor) -> None:
+        if record is None:
+            return
+        cls._attach_tiny_aggregate_baseline(record, executor)
+        cls._append_tiny_exit_events(record, executor)
+        baseline = record.get("aggregate_baseline")
+        baseline_trade_ids = set(baseline["trade_ids"]) if baseline is not None else set()
+        record["fills"] = [
+            fill for fill in record["fills"] if fill["trade_id"] not in baseline_trade_ids
+        ]
+        detailed_base = sum(
+            (Decimal(fill["amount"]) for fill in record["fills"]), Decimal("0")
+        )
+        detailed_quote = sum(
+            (Decimal(fill["quote"]) for fill in record["fills"]), Decimal("0")
+        )
+        detailed_fees = sum(
+            (Decimal(fill["fee_quote"]) for fill in record["fills"]), Decimal("0")
+        )
+        if baseline is not None:
+            record["filled_amount"] = str(Decimal(baseline["filled_base"]) + detailed_base)
+            record["executed_amount_quote"] = str(
+                Decimal(baseline["filled_quote"]) + detailed_quote
+            )
+            record["fees_quote"] = str(Decimal(baseline["fees_quote"]) + detailed_fees)
+            detailed_trade_ids = {fill["trade_id"] for fill in record["fills"]}
+            record["fill_checkpoint"]["trade_ids"] = sorted(
+                baseline_trade_ids | detailed_trade_ids
+            )
+        else:
+            record["fees_quote"] = str(detailed_fees)
+
+    @classmethod
     def _snapshot_tiny_history(cls, executor) -> list:
         history = []
         for tracked in sorted(executor._failed_orders, key=lambda item: item.order_id or ""):
@@ -168,37 +201,10 @@ class ExecutorRuntimeRestorer:
             if order is None or order.trade_type != executor.close_order_side:
                 continue
             record = cls._snapshot_order(tracked, include_fills=True)
-            cls._append_tiny_exit_events(record, executor)
-            cls._attach_tiny_aggregate_baseline(record, executor)
+            cls._normalize_tiny_exit_record(record, executor)
             if not record["fills"] and Decimal(record["filled_amount"]) == 0:
                 continue
             record["record_kind"] = "tiny_historical_exit"
-            baseline = record.get("aggregate_baseline")
-            baseline_trade_ids = set(baseline["trade_ids"]) if baseline is not None else set()
-            record["fills"] = [
-                fill for fill in record["fills"] if fill["trade_id"] not in baseline_trade_ids
-            ]
-            detailed_base = sum(
-                (Decimal(fill["amount"]) for fill in record["fills"]), Decimal("0")
-            )
-            detailed_quote = sum(
-                (Decimal(fill["quote"]) for fill in record["fills"]), Decimal("0")
-            )
-            detailed_fees = sum(
-                (Decimal(fill["fee_quote"]) for fill in record["fills"]), Decimal("0")
-            )
-            if baseline is not None:
-                record["filled_amount"] = str(Decimal(baseline["filled_base"]) + detailed_base)
-                record["executed_amount_quote"] = str(
-                    Decimal(baseline["filled_quote"]) + detailed_quote
-                )
-                record["fees_quote"] = str(Decimal(baseline["fees_quote"]) + detailed_fees)
-                detailed_trade_ids = {fill["trade_id"] for fill in record["fills"]}
-                record["fill_checkpoint"]["trade_ids"] = sorted(
-                    baseline_trade_ids | detailed_trade_ids
-                )
-            else:
-                record["fees_quote"] = str(detailed_fees)
             history.append(record)
         return history
 
@@ -276,8 +282,7 @@ class ExecutorRuntimeRestorer:
             "tiny_merge_reconciliation_required": executor._tiny_merge_reconciliation_required,
         }
         if config.tiny is not None:
-            cls._append_tiny_exit_events(take_profit_order, executor)
-            cls._attach_tiny_aggregate_baseline(take_profit_order, executor)
+            cls._normalize_tiny_exit_record(take_profit_order, executor)
             record["tiny_historical_exit_orders"] = cls._snapshot_tiny_history(executor)
             record["tiny_exit_history_version"] = 1
             record["tiny_exit_history_complete"] = True
