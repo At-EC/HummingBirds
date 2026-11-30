@@ -424,3 +424,165 @@ def test_legacy_quickstart_sigkill_still_running_blocks_recreate(monkeypatch):
     assert bootstraps == [("demo", None, None)]
     assert ("kill", "--signal", "KILL", "demo") in calls
     assert all(call[0] not in {"rm", "run"} for call in calls)
+
+
+def test_image_controllers_mode_skips_only_normalized_controller_mount():
+    inspect = make_inspect()
+    inspect["Mounts"] = [{
+        "Source": f"/host/{name}", "Destination": destination, "Mode": "rw",
+    } for name, destination in [
+        ("controllers", "/home/hummingbot/controllers/../controllers/"),
+        ("conf-controllers", "/home/hummingbot/conf/controllers"),
+        ("conf", "/home/hummingbot/conf"),
+        ("data", "/home/hummingbot/data"),
+        ("logs", "/home/hummingbot/logs"),
+        ("scripts", "/home/hummingbot/scripts"),
+        ("certs", "/home/hummingbot/certs"),
+        ("connectors", "/home/hummingbot/connectors"),
+        ("controllers-extra", "/home/hummingbot/controllers-extra"),
+    ]]
+
+    default_args = build_run_args(inspect, "/tmp/env", "target:image")
+    image_args = build_run_args(
+        inspect, "/tmp/env", "target:image", use_image_controllers=True
+    )
+
+    controller_mount = "/host/controllers:/home/hummingbot/controllers/../controllers/:rw"
+    assert controller_mount in default_args
+    assert controller_mount not in image_args
+    for name, destination in [
+        ("conf-controllers", "/home/hummingbot/conf/controllers"),
+        ("conf", "/home/hummingbot/conf"),
+        ("data", "/home/hummingbot/data"),
+        ("logs", "/home/hummingbot/logs"),
+        ("scripts", "/home/hummingbot/scripts"),
+        ("certs", "/home/hummingbot/certs"),
+        ("connectors", "/home/hummingbot/connectors"),
+        ("controllers-extra", "/home/hummingbot/controllers-extra"),
+    ]:
+        mount = f"/host/{name}:{destination}:rw"
+        assert mount in default_args
+        assert mount in image_args
+    assert default_args.count("-v") == 9
+    assert image_args.count("-v") == 8
+
+
+def test_image_controller_validation_uses_target_image_python(monkeypatch):
+    from scripts import condor_recreate
+
+    calls = []
+    monkeypatch.setattr(
+        condor_recreate, "docker", lambda *args: calls.append(args) or "",
+        raising=False,
+    )
+
+    assert condor_recreate.image_controllers_supported("target:image")
+
+    command = calls[0]
+    assert command[:5] == (
+        "run", "--rm", "--entrypoint", "/opt/conda/envs/hummingbot/bin/python",
+        "target:image",
+    )
+    assert command[5] == "-c"
+    assert "PMMister" in command[6]
+    assert "PMMisterLossExit" in command[6]
+    assert "PMMisterLossExitConfig.model_fields" in command[6]
+    assert "tiny_enabled" in command[6]
+    assert "-v" not in command
+    assert "--mount" not in command
+
+    def failed_target_validation(*args):
+        raise subprocess.CalledProcessError(1, args, stderr="tiny_enabled missing")
+
+    monkeypatch.setattr(condor_recreate, "docker", failed_target_validation)
+    assert not condor_recreate.image_controllers_supported("target:image")
+
+
+def test_image_controller_validation_failure_blocks_all_mutation(monkeypatch):
+    from scripts import condor_recreate
+
+    calls = []
+    actions = []
+
+    def fake_docker(*args):
+        calls.append(args)
+        if args[0] == "inspect":
+            return json.dumps([make_inspect()])
+        raise AssertionError(f"unexpected Docker mutation: {args}")
+
+    monkeypatch.setattr(condor_recreate, "docker", fake_docker)
+    monkeypatch.setattr(
+        condor_recreate, "image_controllers_supported", lambda _: False, raising=False
+    )
+    for name in (
+        "recovery_supported", "image_supports_recovery",
+        "bootstrap_open_orders", "stop_keep_open_orders",
+    ):
+        monkeypatch.setattr(
+            condor_recreate, name, lambda *args: actions.append((name, args)),
+            raising=False,
+        )
+
+    assert main([
+        "--container", "demo", "--use-image-controllers", "--keep-open-orders",
+        "--yes", "--live",
+    ]) == 2
+    assert calls == [("inspect", "demo")]
+    assert actions == []
+
+
+def test_image_controllers_dry_run_reports_mode_without_target_validation(
+        monkeypatch, capsys):
+    from scripts import condor_recreate
+
+    calls = []
+    monkeypatch.setattr(
+        condor_recreate, "docker",
+        lambda *args: calls.append(args) or json.dumps([make_inspect()]),
+    )
+    monkeypatch.setattr(
+        condor_recreate, "image_controllers_supported",
+        lambda _: (_ for _ in ()).throw(AssertionError("dry-run ran target image")),
+        raising=False,
+    )
+
+    assert main(["--container", "demo", "--use-image-controllers"]) == 0
+    assert "USE_IMAGE_CONTROLLERS=True" in capsys.readouterr().out
+    assert calls == [("inspect", "demo")]
+
+
+def test_image_controllers_mode_is_forwarded_to_target_run(monkeypatch, tmp_path):
+    from scripts import condor_recreate
+
+    inspect = make_inspect()
+    modes = []
+    original_builder = condor_recreate.build_run_args
+
+    def tracked_builder(inspect, env_file, image, use_image_controllers=False):
+        modes.append(use_image_controllers)
+        return original_builder(
+            inspect, env_file, image, use_image_controllers=use_image_controllers
+        )
+
+    def fake_docker(*args):
+        if args[0] == "inspect":
+            return json.dumps([inspect])
+        if args[0] == "run":
+            return "new-container-id"
+        return ""
+
+    monkeypatch.setattr(condor_recreate, "docker", fake_docker)
+    monkeypatch.setattr(condor_recreate, "build_run_args", tracked_builder)
+    monkeypatch.setattr(
+        condor_recreate, "image_controllers_supported", lambda _: True, raising=False
+    )
+    monkeypatch.setattr(condor_recreate, "health_check", lambda _: (True, "healthy"))
+    monkeypatch.setattr(condor_recreate.time, "sleep", lambda _: None)
+    monkeypatch.setattr(condor_recreate, "BACKUP_ROOT", tmp_path / "backups")
+    monkeypatch.setattr(condor_recreate, "ENV_ROOT", tmp_path / "env")
+
+    assert main([
+        "--container", "demo", "--image", "target:image",
+        "--use-image-controllers", "--yes", "--live",
+    ]) == 0
+    assert modes == [True]

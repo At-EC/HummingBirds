@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import pathlib
+import posixpath
 import subprocess
 import tempfile
 import time
@@ -15,7 +16,7 @@ def docker(*args):
     return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def build_run_args(inspect, env_file, image):
+def build_run_args(inspect, env_file, image, use_image_controllers=False):
     config, host = inspect["Config"], inspect["HostConfig"]
     args = [
         "run", "-d", "--name", inspect["Name"].lstrip("/"),
@@ -25,6 +26,9 @@ def build_run_args(inspect, env_file, image):
         "--workdir", config["WorkingDir"],
     ]
     for mount in inspect["Mounts"]:
+        if (use_image_controllers and posixpath.normpath(mount["Destination"])
+                == "/home/hummingbot/controllers"):
+            continue
         mode = "ro" if mount.get("Mode") == "ro" else "rw"
         args += ["-v", f"{mount['Source']}:{mount['Destination']}:{mode}"]
     for key, value in config.get("Labels", {}).items():
@@ -143,6 +147,23 @@ def image_supports_recovery(image):
         return False
 
 
+def image_controllers_supported(image):
+    probe = (
+        "from controllers.generic.pmm_mister import PMMister; "
+        "from controllers.generic.pmm_mister_loss_exit import "
+        "PMMisterLossExit, PMMisterLossExitConfig; "
+        "assert 'tiny_enabled' in PMMisterLossExitConfig.model_fields"
+    )
+    try:
+        docker(
+            "run", "--rm", "--entrypoint", "/opt/conda/envs/hummingbot/bin/python",
+            image, "-c", probe,
+        )
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
 def health_check(inspect):
     state = json.loads(docker("inspect", inspect["Name"].lstrip("/")))[0]["State"]
     if not state.get("Running"):
@@ -191,6 +212,7 @@ def main(argv=None):
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--keep-open-orders", action="store_true")
+    parser.add_argument("--use-image-controllers", action="store_true")
     parser.add_argument("--recovery-controller-id")
     parser.add_argument("--recovery-trading-pair")
     args = parser.parse_args(argv)
@@ -206,11 +228,15 @@ def main(argv=None):
     print(f"NETWORK={inspect['HostConfig']['NetworkMode']}")
     print(f"CMD={inspect['Config'].get('Cmd') or []}")
     print(f"LIVE_DEPLOYMENT={live}")
+    print(f"USE_IMAGE_CONTROLLERS={args.use_image_controllers}")
     if not args.yes:
         print("DRY_RUN=true")
         return 0
     if live and not args.live:
         print("Refusing live deployment without --live")
+        return 2
+    if args.use_image_controllers and not image_controllers_supported(args.image):
+        print("Refusing use-image-controllers: target image controller validation failed")
         return 2
     if args.keep_open_orders:
         if not recovery_supported(name):
@@ -233,7 +259,10 @@ def main(argv=None):
     write_environment(inspect, env_file, keep_open_orders=args.keep_open_orders)
     docker("rm", "-f", name)
     try:
-        container_id = docker(*build_run_args(inspect, env_file, args.image))
+        container_id = docker(*build_run_args(
+            inspect, env_file, args.image,
+            use_image_controllers=args.use_image_controllers,
+        ))
         print(f"RECREATED={name} ID={container_id[:12]}")
     except subprocess.CalledProcessError as error:
         print(f"CUSTOM_IMAGE_FAILED={error.stderr[:500]}")
