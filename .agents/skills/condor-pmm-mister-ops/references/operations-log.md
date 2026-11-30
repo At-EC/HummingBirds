@@ -370,3 +370,13 @@
 - 验证：原容器 running，镜像为 `v2.17.0-tiny-cycle-handoff-3eabe6b`，保留停止撤单跳过环境。16:35 UTC 交易所快照共 135 笔非终态订单：120 SELL OPEN、1 SELL PARTIALLY_FILLED、14 BUY OPEN；原缺失 BUY 仍 OPEN。当前启动周期文件日志 422 行、恢复 BLOCK=0。配置只读复核为 false，两个重复实例均 exited。订单快照保存在 `/root/condor-backups/recreated-bots/bot_20261126161333-20261126-161343-open-orders-20261130T163557Z.json`。
 - 提交与部署：原 Bot 已恢复运行；只更新项目记忆，无策略代码修改。后续不得自动开启 Tiny，也不得为启用 Tiny 重启。
 - 遗留问题：运行中余额不足与订单恢复后的刷新仍需观察；本次不宣称所有 Tiny 生命周期或所有历史订单归属均已验证。
+
+
+## 2026-11-30：回退实盘到 Tiny 功能之前的稳定版本
+
+- 用户目标：说明 SSH 部署方式，并因 Web 操作和 Tiny 2.0 持续异常，将实盘回退到 Tiny feature 之前的版本。
+- 实际改动：定位 Tiny 设计前的最后稳定代码 `784ef79` 和已验证镜像 `v2.17.0-recovery-legacy-cleanup`。隔离无网络测试发现旧版配置模型拒绝 8 个 `tiny_*` 额外字段；从内存移除后配置解析成功，现有恢复记录可加载，245 个 Executor 配置均可由旧版 `PositionExecutorConfig` 解析。备份配置、恢复记录和订单基线后，从实际 YAML 仅删除 8 个顶层 `tiny_*` 字段，使用保留订单重建流程切换到旧镜像；未使用 `--use-image-controllers`，因为该选项的当前探针专门要求 Tiny 字段，而原容器本就没有 controllers 源码挂载。
+- 新发现：订单基线工具输出带 `ORDER_BASELINE_JSON=` 前缀，首次解析因直接 `json.loads` 失败而在任何配置/容器改动前中止；诊断后按前缀解析取得成功，不将此次失败描述为交易所空订单。旧版保留亏损退出、预算保护、TP 同向距离过滤、恢复遥测和旧记录清理，不包含 Tiny。
+- 验证：容器 16:49 UTC 启动并 running，实际运行类 `PMMisterLossExitConfig.model_fields` 不含 `tiny_enabled`，配置无任何 `tiny_*` 键。回退前 98 笔非终态订单在回退后按客户端订单 ID 全部仍存在，缺失 0；对照时共 114 笔（89 SELL OPEN、1 SELL PARTIALLY_FILLED、24 BUY OPEN），新增 16。当前启动文件日志 351 行、恢复 BLOCK=0。备份与前后订单快照位于 `/root/condor-backups/pre-tiny-rollback/20261130T164846Z/`。
+- 提交与部署：实盘已切换到 `hummingbot/pmm-mister-loss-exit:v2.17.0-recovery-legacy-cleanup`；只更新项目记忆，不回删仓库中的 Tiny 历史提交。
+- 遗留问题：当前启动日志仍出现 Binance `-2010` 余额不足，回退不解决资金占用问题；恢复后策略仍会按既有规则刷新和成交，不能把全部新增订单或成交归为盈利。
