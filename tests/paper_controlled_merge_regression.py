@@ -515,3 +515,201 @@ async def test_real_connector_l1_tiny_merge_conserves_lots_fees_and_ready_checkp
     assert len(scenario.events(SellOrderCompletedEvent)) == 0
     assert len(scenario.events(BuyOrderCreatedEvent)) == 2
     assert len(scenario.events(SellOrderCreatedEvent)) == 5
+
+
+async def test_real_connector_sell_l1_tiny_merge_conserves_lots_fees_and_ready_checkpoint(
+        tmp_path):
+    scenario = ControlledPaperMergeScenario(tmp_path / "runtime")
+    await scenario.bootstrap()
+    parent = scenario.l1[TradeType.SELL]
+    source = scenario.tiny[TradeType.SELL]
+    opposite = scenario.tiny[TradeType.BUY]
+    parent_entry = parent._open_order.order_id
+    source_entry = source._open_order.order_id
+    opposite_entry = opposite._open_order.order_id
+    assert parent_entry.startswith("sell://")
+    assert source_entry.startswith("sell://")
+    assert opposite_entry.startswith("buy://")
+
+    # A controlled BUY above both LIMIT prices fills the real SELL parent and
+    # Tiny orders through CompositeOrderBook -> PaperTradeExchange listeners.
+    await scenario.trade(TradeType.BUY, "102.1", trade_id="controlled-sell-l1-and-tiny")
+
+    assert parent._paper_trade_orders[parent_entry].current_state == OrderState.FILLED
+    assert source._paper_trade_orders[source_entry].current_state == OrderState.FILLED
+    assert parent._paper_trade_orders[parent_entry].trade_type == TradeType.SELL
+    assert source._paper_trade_orders[source_entry].trade_type == TradeType.SELL
+    assert len(scenario.events(OrderFilledEvent, parent_entry)) == 1
+    assert len(scenario.events(OrderFilledEvent, source_entry)) == 1
+    assert scenario.events(OrderFilledEvent, parent_entry)[0].price == Decimal("102")
+    assert scenario.events(OrderFilledEvent, source_entry)[0].price == Decimal("100.1")
+    assert len(scenario.events(SellOrderCompletedEvent, parent_entry)) == 1
+    assert len(scenario.events(SellOrderCompletedEvent, source_entry)) == 1
+    assert opposite._paper_trade_orders[opposite_entry].current_state == OrderState.OPEN
+
+    finish = scenario.step(scenario.now + 1)
+    assert {type(action) for action in finish} == {FinishTinyEntryAction}
+    assert {action.executor_id for action in finish} == {
+        source.config.id, opposite.config.id
+    }
+    scenario.execute(finish)
+    await flush_connector_events()
+
+    assert opposite._paper_trade_orders[opposite_entry].current_state == OrderState.CANCELED
+    assert len(scenario.events(OrderCancelledEvent, opposite_entry)) == 1
+    assert opposite_entry not in scenario.active_order_ids
+
+    # Filled SELL entries must produce real BUY LIMIT take-profits.
+    await scenario.control_all()
+    assert parent._take_profit_limit_order is not None
+    assert source._take_profit_limit_order is not None
+    parent_tp = parent._take_profit_limit_order.order_id
+    tiny_tp = source._take_profit_limit_order.order_id
+    assert parent_tp.startswith("buy://")
+    assert tiny_tp.startswith("buy://")
+    assert parent._paper_trade_orders[parent_tp].trade_type == TradeType.BUY
+    assert source._paper_trade_orders[tiny_tp].trade_type == TradeType.BUY
+    assert parent._paper_trade_orders[parent_tp].current_state == OrderState.OPEN
+    assert source._paper_trade_orders[tiny_tp].current_state == OrderState.OPEN
+    assert len(scenario.events(BuyOrderCreatedEvent, parent_tp)) == 1
+    assert len(scenario.events(BuyOrderCreatedEvent, tiny_tp)) == 1
+    assert {parent_tp, tiny_tp} <= scenario.active_order_ids
+    assert opposite.status == RunnableStatus.TERMINATED
+    assert opposite.close_type == CloseType.COMPLETED
+
+    original_parent_price = scenario.strategy.order_requests[parent_tp]["price"]
+    original_parent_remaining = parent.amount_to_close
+    original_tiny_remaining = source.amount_to_close
+    original_fees = parent.cum_fees_quote + source.cum_fees_quote
+    original_entry_quote = parent.open_filled_amount_quote + source._tiny_filled_quote
+    original_executor_ids = {executor.config.id for executor in scenario.executors}
+    assert original_parent_price == Decimal("101.898")
+    assert scenario.strategy.order_requests[tiny_tp]["price"] == Decimal("99.6996")
+    assert original_parent_remaining > 0
+    assert original_tiny_remaining > 0
+    assert original_fees > 0
+    assert Decimal("98") < scenario.strategy.order_requests[tiny_tp]["price"] < Decimal("102")
+
+    # The initial band retains the BUY TP. Moving the next band's lower bound
+    # above 99.6996 makes the Tiny TP outside and starts the mirror merge.
+    assert scenario.step(scenario.now + 1) == []
+    assert scenario.controller._tiny_coordinator.state == TinyState.TP_ACTIVE
+    next_band = TinyBand(
+        2, "l1-buy-2", "l1-sell-2", Decimal("99.8"), Decimal("102")
+    )
+    assert scenario.strategy.order_requests[tiny_tp]["price"] < next_band.buy_price
+    prepare = scenario.step(scenario.now + 1, next_band)
+
+    assert len(prepare) == 1 and isinstance(prepare[0], PrepareTinyMergeAction)
+    assert prepare[0].executor_id == source.config.id
+    assert scenario.controller._tiny_coordinator.state == TinyState.MERGE_CANCELLING
+    scenario.execute(prepare)
+    await flush_connector_events()
+
+    saved = scenario.store.load()
+    saved_source = next(
+        record for record in saved["executors"]
+        if record["executor_id"] == source.config.id
+    )
+    assert saved["tiny_state"]["merge_dispatch"] == {
+        "action": None, "finalize": None, "restore": None
+    }
+    assert saved_source["tiny_runtime"]["merge_id"] is None
+    assert saved_source["tiny_runtime"]["merge_pending"] is False
+    assert scenario.controller.recovery_state == "READY"
+    assert source._tiny_merge_ready
+    assert source._tiny_merge_reconciled
+    assert source._tiny_merge_remaining_amount == original_tiny_remaining
+    assert source._paper_trade_orders[tiny_tp].current_state == OrderState.CANCELED
+    assert len(scenario.events(OrderCancelledEvent, tiny_tp)) == 1
+
+    merge = scenario.step(scenario.now + 1)
+    assert len(merge) == 1 and isinstance(merge[0], MergeTinyPositionAction)
+    assert merge[0].executor_id == parent.config.id
+    assert merge[0].source_executor_id == source.config.id
+    merge_id = merge[0].merge_id
+    scenario.execute(merge)
+    await flush_connector_events()
+
+    pre_merge_saved = scenario.store.load()
+    pre_merge_source = next(
+        record for record in pre_merge_saved["executors"]
+        if record["executor_id"] == source.config.id
+    )
+    pre_merge_parent = next(
+        record for record in pre_merge_saved["executors"]
+        if record["executor_id"] == parent.config.id
+    )
+    assert pre_merge_saved["tiny_state"]["merge_id"] == merge_id
+    assert pre_merge_saved["tiny_state"]["merge_dispatch"]["action"] is None
+    assert pre_merge_source["tiny_runtime"]["merge_id"] == merge_id
+    assert pre_merge_source["tiny_runtime"]["merge_ready"] is True
+    assert pre_merge_parent["pending_l1_merge"] is None
+    assert merge_id not in pre_merge_parent["applied_tiny_merge_ids"]
+    assert scenario.controller._tiny_merge_action_sent == merge_id
+
+    merged_tp = parent._take_profit_limit_order.order_id
+    assert merged_tp.startswith("buy://")
+    assert merged_tp != parent_tp
+    assert parent._paper_trade_orders[parent_tp].current_state == OrderState.CANCELED
+    assert parent._paper_trade_orders[merged_tp].current_state == OrderState.OPEN
+    assert parent._paper_trade_orders[merged_tp].trade_type == TradeType.BUY
+    assert len(scenario.events(OrderCancelledEvent, parent_tp)) == 1
+    assert len(scenario.events(BuyOrderCreatedEvent, merged_tp)) == 1
+    assert merged_tp in scenario.active_order_ids
+    assert parent_tp not in scenario.active_order_ids
+    assert tiny_tp not in scenario.active_order_ids
+    merged_request = scenario.strategy.order_requests[merged_tp]
+    merged_order = parent._paper_trade_orders[merged_tp]
+    expected_merged_amount = original_parent_remaining + original_tiny_remaining
+    assert merged_request["side"] == TradeType.BUY
+    assert merged_request["price"] == original_parent_price
+    assert merged_request["amount"] == expected_merged_amount
+    assert merged_order.price == original_parent_price
+    assert merged_order.amount == expected_merged_amount
+    assert parent.amount_to_close == expected_merged_amount
+    assert sum(
+        lot.remaining_amount for lot in parent.merged_exit_lots.values()
+    ) == expected_merged_amount
+    assert parent.merged_exit_lots[parent.config.id].remaining_amount == original_parent_remaining
+    assert parent.merged_exit_lots[source.config.id].remaining_amount == original_tiny_remaining
+    assert all(lot.side == TradeType.SELL for lot in parent.merged_exit_lots.values())
+    assert sum(
+        lot.entry_quote for lot in parent.merged_exit_lots.values()
+    ) == original_entry_quote
+    assert sum(
+        lot.fees_quote for lot in parent.merged_exit_lots.values()
+    ) == Decimal("0")
+    assert parent.cum_fees_quote + source.cum_fees_quote == original_fees
+
+    finalize = scenario.step(scenario.now + 1)
+    assert len(finalize) == 1 and isinstance(finalize[0], FinalizeTinyMergeAction)
+    assert finalize[0].executor_id == source.config.id
+    scenario.execute(finalize)
+    assert scenario.step(scenario.now + 1) == []
+
+    assert source.status == RunnableStatus.TERMINATED
+    assert source.close_type == CloseType.COMPLETED
+    assert source._tiny_merge_finalized
+    assert not source._tiny_merge_pending
+    assert source._take_profit_limit_order is None
+    assert parent._take_profit_limit_order.order_id == merged_tp
+    assert parent._take_profit_limit_order.price == original_parent_price
+    assert parent.cum_fees_quote + source.cum_fees_quote == original_fees
+    assert scenario.controller._tiny_coordinator.state == TinyState.MERGED
+    assert scenario.controller.recovery_state == "READY"
+    assert {executor.config.id for executor in scenario.executors} == original_executor_ids
+    assert len([executor for executor in scenario.executors if executor.config.tiny is not None]) == 2
+    assert len(scenario.events(OrderFilledEvent)) == 2
+    assert len(scenario.events(OrderCancelledEvent)) == 3
+    assert len(scenario.events(SellOrderCompletedEvent)) == 2
+    assert len(scenario.events(BuyOrderCompletedEvent)) == 0
+    assert {
+        event.order_id for event in scenario.events(SellOrderCreatedEvent)
+    } == {parent_entry, source_entry}
+    assert {
+        event.order_id for event in scenario.events(BuyOrderCreatedEvent)
+    } == {
+        scenario.l1[TradeType.BUY]._open_order.order_id,
+        opposite_entry, parent_tp, tiny_tp, merged_tp,
+    }
