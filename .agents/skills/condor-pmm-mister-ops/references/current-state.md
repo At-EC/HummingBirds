@@ -76,6 +76,7 @@
 - 执行过程中修复了迟到成交、取消后才更新 TP、DUAL_EXIT 选边、预算隔离、部分成交风险、合并拒绝/回退、两阶段恢复和旧快照成交历史问题。任何缺少完整历史标记的旧 Tiny 快照均 BLOCK，不猜测历史成交。
 - 当前证据为确定性 Paper 事件和隔离镜像测试，不是实际 `binance_paper_trade` 市场成交验证。真实 Paper、实盘参数和启用均需后续单独完成。
 - Tiny 规格 `docs/superpowers/specs/2026-11-29-pmm-mister-tiny-l1-design.md`，实施计划 `docs/superpowers/plans/2026-11-29-pmm-mister-tiny-l1.md`。
+- Tiny 功能已快进合并到本地 main；合并结果使用独立镜像重新构建并验证 312 passed。PR #1 `https://github.com/At-EC/HummingBirds/pull/1` 已更新完整范围与验证记录，继续保留 Draft，等待真实 Paper 验证；工作区和功能分支均保留，未启用实盘 Tiny。
 
 ## 常用入口
 

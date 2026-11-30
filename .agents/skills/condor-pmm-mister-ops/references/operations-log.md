@@ -181,3 +181,12 @@
 - 验证：八项任务均通过独立审查；最终全分支审查 Ready to merge: Yes，无剩余代码发现。最终从当前提交 8cf3b4c 归档构建 `v2.17.0-tiny-dev-8cf3b4c`，显式全文件 pytest 312 passed；默认发现和 unittest 也通过。旧 tiny-dev 标签曾停留在 73a2280，已明确排除。
 - 提交与部署：最终代码提交 `8cf3b4c fix: enforce Tiny history markers and aggregate deltas`；无实盘启用、配置修改或 Bot 重启。
 - 遗留问题：确定性事件与镜像测试不等于真实 binance_paper_trade 市场验证；启用前需完成真实 Paper 验证、参数确认和单独实盘授权。
+
+## 2026-11-29：本地合并 main 并更新 Tiny PR
+
+- 用户目标：选择本地合并 main，同时推送并创建/更新 Pull Request。
+- 实际改动：确认 main 工作区干净并同步远程引用，将功能分支快进合并到本地 main；更新现有 PR #1 的标题、恢复与 Tiny 功能说明、验证证据和启用边界。保留工作区和功能分支。
+- 新发现：PR #1 原内容仅描述早期恢复功能，现已补充 Tiny、全部安全修复和默认关闭边界；无需要新建第二个 PR。
+- 验证：从本地 main 合并结果归档源码并构建 `v2.17.0-tiny-main-5be7a66`，显式全文件测试 312 passed；随后仅更新文档记忆。
+- 提交与部署：本地 main 已合并，远程功能分支和 PR 已更新；未推送 main，未启用实盘或重启 Bot。
+- 遗留问题：PR 保持 Draft，等待真实 binance_paper_trade 验证和后续启用决策。
