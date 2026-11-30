@@ -632,7 +632,15 @@ def validate_recovery_payload(payload: dict) -> None:
                     and is_retired_tiny_executor(executor)
                 )
                 if not retired_handoff:
-                    raise ValueError("Tiny runtime cycle and config/coordinator cycle differ")
+                    raise ValueError(
+                        "Tiny runtime cycle and config/coordinator cycle differ: "
+                        f"executor_id={executor_id} "
+                        f"coordinator_state={tiny_state.get('state')} "
+                        f"coordinator_cycle={tiny_state.get('cycle_id')} "
+                        f"config_cycle={tiny_config.get('cycle_id')} "
+                        f"runtime_cycle={runtime.get('cycle_id') if isinstance(runtime, dict) else None} "
+                        f"is_retired_tiny_executor={retired_handoff}"
+                    )
         _validate_tiny_history(executor, seen_order_ids)
         _validate_lots(executor)
         pending = executor.get("pending_l1_merge")

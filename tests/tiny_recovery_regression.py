@@ -875,3 +875,19 @@ def test_retired_tiny_requires_exactly_one_filled_exit_record(tmp_path, mode, al
     else:
         with pytest.raises(ValueError, match="cycle"):
             validate_recovery_payload(payload)
+
+
+def test_cycle_mismatch_diagnoses_active_old_tiny_without_sensitive_data():
+    payload = pre_dispatch_merge_payload()
+    mark_payload_as_new_entry_cycle(payload)
+
+    with pytest.raises(ValueError) as error:
+        validate_recovery_payload(payload)
+
+    assert str(error.value) == (
+        "Tiny runtime cycle and config/coordinator cycle differ: "
+        "executor_id=tiny-source coordinator_state=ENTRY_ACTIVE "
+        "coordinator_cycle=new-cycle config_cycle=tiny-1 runtime_cycle=tiny-1 "
+        "is_retired_tiny_executor=False"
+    )
+    assert "0.6" not in str(error.value)
