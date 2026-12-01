@@ -1869,12 +1869,18 @@ class PositionExecutor(ExecutorBase):
             return
         message = event.error_message or ""
         if self.config.tiny is None and OrderBudgetGuard.is_no_budget_error(message):
+            failure_side = self.config.side
+            if ((self._take_profit_limit_order
+                 and event.order_id == self._take_profit_limit_order.order_id)
+                    or (self._close_order and event.order_id == self._close_order.order_id)
+                    or event.order_id in self._loss_exit_orders):
+                failure_side = self.close_order_side
             OrderBudgetGuard.note_no_budget(
                 self.config.controller_id,
                 self._strategy.current_timestamp,
                 self.config.no_budget_retry_seconds,
                 message,
-                side=self.config.side,
+                side=failure_side,
             )
         if self._is_paper_trade():
             self._update_paper_trade_order_state(event, OrderState.FAILED)
