@@ -85,6 +85,34 @@ class NoBudgetTpCancelTests(unittest.TestCase):
             "next",
         )
 
+    def test_sell_budget_failure_only_cancels_sell_tp(self):
+        OrderBudgetGuard.reset()
+        OrderBudgetGuard.note_no_budget(
+            self.config.id, 100.0, 30, "sell budget", side=TradeType.SELL,
+        )
+        add_tp(self.controller, "buy-tp", TradeType.SELL, Decimal("80"))
+        add_tp(self.controller, "sell-tp", TradeType.BUY, Decimal("120"))
+
+        action = self.controller.get_no_budget_tp_cancel_action()
+
+        self.assertEqual(action.executor_id, "sell-tp")
+        self.controller.executors_info[1].custom_info["no_budget_tp_cancel_requested"] = True
+        self.assertIsNone(self.controller.get_no_budget_tp_cancel_action())
+
+    def test_buy_budget_failure_only_cancels_buy_tp(self):
+        OrderBudgetGuard.reset()
+        OrderBudgetGuard.note_no_budget(
+            self.config.id, 100.0, 30, "buy budget", side=TradeType.BUY,
+        )
+        add_tp(self.controller, "buy-tp", TradeType.SELL, Decimal("80"))
+        add_tp(self.controller, "sell-tp", TradeType.BUY, Decimal("120"))
+
+        action = self.controller.get_no_budget_tp_cancel_action()
+
+        self.assertEqual(action.executor_id, "buy-tp")
+        self.controller.executors_info[0].custom_info["no_budget_tp_cancel_requested"] = True
+        self.assertIsNone(self.controller.get_no_budget_tp_cancel_action())
+
     def test_executor_cancels_without_requote_and_holds_position(self):
         OrderBudgetGuard.reset()
         executor = make_executor()

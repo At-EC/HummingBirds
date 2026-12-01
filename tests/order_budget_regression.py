@@ -1,6 +1,21 @@
 from decimal import Decimal
 
+from hummingbot.core.data_type.common import TradeType
 from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
+
+
+def test_budget_pause_and_fill_recovery_are_directional():
+    OrderBudgetGuard.reset()
+    OrderBudgetGuard.note_no_budget("bot-a", 100.0, 300, "buy budget", side=TradeType.BUY)
+    OrderBudgetGuard.note_no_budget("bot-a", 100.0, 300, "sell budget", side=TradeType.SELL)
+    assert OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.BUY)
+    assert OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.SELL)
+    assert OrderBudgetGuard.snapshot("bot-a", 101.0, side=TradeType.BUY)["no_budget_side"] == "BUY"
+
+    OrderBudgetGuard.note_fill("bot-a", side=TradeType.BUY)
+
+    assert not OrderBudgetGuard.is_paused("bot-a", 102.0, side=TradeType.BUY)
+    assert OrderBudgetGuard.is_paused("bot-a", 102.0, side=TradeType.SELL)
 
 
 def test_pause_is_per_controller_and_recovers_on_fill_or_timeout():

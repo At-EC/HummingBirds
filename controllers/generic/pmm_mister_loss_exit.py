@@ -906,7 +906,9 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         if self.recovery_state not in ("READY", "DISABLED"):
             return None
         now = self.market_data_provider.time()
-        if OrderBudgetGuard.is_paused(self.config.id, now):
+        entry_side = (TradeType.BUY if level_id.startswith("buy")
+                      else TradeType.SELL if level_id.startswith("sell") else None)
+        if OrderBudgetGuard.is_paused(self.config.id, now, side=entry_side):
             return None
         allowed, reason = OrderBudgetGuard.check_minimum(
             self.config.id, amount, price, self.config.min_order_amount_quote
@@ -1176,17 +1178,14 @@ class PMMisterLossExit(_pmm_mister.PMMister):
     def get_no_budget_tp_cancel_action(self) -> Optional[CancelTakeProfitAction]:
         tolerance = self.config.no_budget_tp_cancel_distance_pct
         now = self.market_data_provider.time()
-        budget = OrderBudgetGuard.snapshot(self.config.id, now)
-        if tolerance <= 0 or not budget["no_budget_paused"]:
-            return None
-        pause_at = budget.get("no_budget_paused_at")
-        if pause_at == getattr(self, "_no_budget_last_cancel_pause_at", None):
+        if tolerance <= 0:
             return None
         current_price = self.market_data_provider.get_price_by_type(
             self.config.connector_name, self.config.trading_pair, PriceType.MidPrice
         )
         if current_price is None or not current_price.is_finite() or current_price <= 0:
             return None
+        last_cancels = getattr(self, "_no_budget_last_cancel_pause_by_side", {})
         candidates = []
         for executor in self.executors_info:
             if not _pmm_mister.standard_executor_info(executor):
@@ -1201,25 +1200,39 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 continue
             try:
                 tp_price = Decimal(str(info.get("take_profit_order_price")))
+                if not tp_price.is_finite() or tp_price <= 0:
+                    continue
+                if executor.config.side == TradeType.SELL:
+                    tp_side = TradeType.BUY
+                    distance = (current_price - tp_price) / current_price
+                elif executor.config.side == TradeType.BUY:
+                    tp_side = TradeType.SELL
+                    distance = (tp_price - current_price) / current_price
+                else:
+                    continue
+                if not distance.is_finite():
+                    continue
             except (InvalidOperation, TypeError, ValueError):
                 continue
-            if not tp_price.is_finite() or tp_price <= 0:
+            budget = OrderBudgetGuard.snapshot(self.config.id, now, side=tp_side)
+            if not budget["no_budget_paused"]:
                 continue
-            if executor.config.side == TradeType.SELL:
-                distance = (current_price - tp_price) / current_price
-            elif executor.config.side == TradeType.BUY:
-                distance = (tp_price - current_price) / current_price
-            else:
+            pause_key = budget.get("no_budget_side")
+            pause_at = budget.get("no_budget_paused_at")
+            if last_cancels.get(pause_key) == pause_at:
                 continue
             if distance > tolerance:
-                candidates.append((distance, executor))
+                candidates.append((distance, executor, tp_side, pause_key, pause_at))
         if not candidates:
             return None
-        _, selected = max(candidates, key=lambda item: (item[0], item[1].id))
-        self._no_budget_last_cancel_pause_at = pause_at
+        distance, selected, tp_side, pause_key, pause_at = max(
+            candidates, key=lambda item: (item[0], item[1].id)
+        )
+        last_cancels[pause_key] = pause_at
+        self._no_budget_last_cancel_pause_by_side = last_cancels
         self.logger().info(
             f"Cancel distant TP for no budget: executor={selected.id} "
-            f"distance={max(candidates, key=lambda item: item[0])[0]}"
+            f"side={tp_side.name} distance={distance}"
         )
         return CancelTakeProfitAction(
             controller_id=self.config.id,
