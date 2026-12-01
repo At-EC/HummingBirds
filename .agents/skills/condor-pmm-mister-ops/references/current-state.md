@@ -18,7 +18,7 @@
 
 - SSH 主机：`root@103.193.150.25`；使用本地既有密钥和 `known_hosts`，秘密不进入仓库。
 - Bot 容器：`bot_20261126161333-20261126-161343`
-- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-daecf16`（2026-12-01 09:45 UTC 起；基于 Tiny 前 `784ef79` 的方向预算 hotfix `daecf16`，不包含 Tiny）。
+- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-28e6df6`（2026-12-01 10:27 UTC 起；包含方向预算隔离和已成交入场预算预检修复，不包含 Tiny）。
 - Controller：`pmm_mister_loss_exit`
 - Controller 配置 ID：`pmm_mister_loss_exit_sample`
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
@@ -32,6 +32,7 @@
 - 2026-11-30 16:35 UTC 手动停止后的恢复快照：两个重复的新实例 `bot_20261130160116-20261130-160126`、`bot_20261130160658-20261130-160730` 已停止；原 Bot 已从归档恢复并使用 `3eabe6b` 镜像运行。首次恢复因 1 笔未登记的历史 BUY 开放单进入 BLOCK，恢复引导在 125 笔开放订单中新增 1 条接管记录，随后保留订单重建成功。当前启动周期文件日志 422 行、恢复 BLOCK=0；16:35 UTC 交易所快照为 135 笔非终态订单（120 SELL OPEN、1 SELL PARTIALLY_FILLED、14 BUY OPEN），原缺失 BUY 仍为 OPEN。
 - 用户在本次恢复后手动设置 `tiny_enabled: false`，明确要求不要再打开；后续维护必须保持关闭，不得因归档或旧记录中的 true 而重新启用。配置修改是否已被运行进程热加载未单独验证，不为切换 Tiny 擅自重启。恢复启动期间出现多笔历史/恢复订单成交回报和 Binance `-2010` 余额不足错误，不能把全部回报视为本次新盈利。
 - 2026-11-30 16:49 UTC 已按用户要求回退到 Tiny 前稳定镜像 `v2.17.0-recovery-legacy-cleanup`。实际运行类没有 `tiny_enabled` 字段，配置中的 8 个 `tiny_*` 顶层字段已备份后移除。回退前 98 笔非终态订单按 ID 全部保留，缺失 0；对照时共 114 笔，新增 16；当前启动周期恢复 BLOCK=0。备份与订单快照在 `/root/condor-backups/pre-tiny-rollback/20261130T164846Z/`。当前仍有 Binance `-2010` 余额不足日志，回退不等于解决资金占用。
+- 2026-12-01 10:27 UTC 已恢复 4 笔错误撤销的 BUY TP：0.070@717.23、0.140@717.37、0.070@721.53、0.133@758.59（ZEC）。4 笔均为新客户端订单 ID、Binance OPEN、零成交，原 Executor 映射和 adopted=true 持续存在，当前启动 BLOCK=0。`28e6df6` 修复已成交入场仍重复检查预算的问题；hotfix 120 项、主分支 405 项测试通过。其他已关闭或无法对应的 TP 未恢复。
 
 ## 2026-11-28 恢复与 Condor 状态修复
 

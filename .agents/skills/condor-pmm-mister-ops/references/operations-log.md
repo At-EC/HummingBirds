@@ -400,3 +400,13 @@
 - 验证：旧版基线 45 项通过。新增 6 个方向测试先在旧代码失败，其中 5 个因缺少 side API、1 个直接复现 BUY 入场失败后 SELL TP 被全局暂停；修复后目标 25 项通过。方向遥测断言也先失败再转为通过。Tiny 前 hotfix 全文件 119 项通过，实际 `daecf16` 镜像再次全文件 119 项通过。主分支 cherry-pick 为 `aeb4ca8`，保留 Tiny 自身预算隔离条件，全文件异步模式 404 项通过。
 - 提交与部署：hotfix 提交 `daecf16`，镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-daecf16`。09:45 UTC 保留订单重建实盘，恢复引导补登记 2 笔；部署前 100 笔基线全部保留，缺失 0，对照时共 101 笔、新增 1。当前恢复 BLOCK=0，无 Tiny 配置或运行字段。独立进程验证 SELL 暂停时 BUY_PAUSED=False、SELL_PAUSED=True、方向字段 SELL。备份与快照位于 `/root/condor-backups/no-budget-direction/20261201T094538Z/`。
 - 遗留问题：部署后当前启动周期尚无自然 `Cancel distant TP for no budget` 事件，方向行为已有单元和镜像证据，但仍需等待真实多方向预算场景继续观察；普通策略刷新和资金不足并未被移除。
+
+
+## 2026-12-01：恢复错误撤销的 4 笔 BUY TP 并修复恢复预算误检
+
+- 用户目标：恢复之前因全局 no-budget 方向缺陷而被错误撤销的 TP。
+- 实际改动：逐笔核对 12 月 1 日 02:35–03:06 的预算撤销日志、历史/当前恢复记录和 Binance 订单。只有 4 个原 SELL Executor 仍能严格对应：AKHR（BUY 0.070 @717.23）、AWxe（0.140 @717.37）、HrM（0.070 @721.53）、FrVN（0.133 @758.59）。其他 Executor 已关闭或无法可靠对应，未恢复。使用新客户端订单 ID 创建 4 笔 LIMIT BUY，原订单均为 CANCELED 且零成交，恢复前无同价格开放 BUY，可用 USDT 充足，当前价不会穿价。
+- 新发现：运行中的旧进程会覆盖手工恢复文件，首次映射未保留；改为保留订单停止后离线更新。随后数据库显示 4 个 Executor 以 `INSUFFICIENT_BALANCE` 退出而非普通刷新：`validate_sufficient_balance()` 在恢复时已成交 SELL 入场仍重新检查 ZEC 余额。新增测试先在旧代码失败后，加入“入场已完成且 TP 开放时跳过原始入场预算预检”的最小修复。原 Executor 同时设置 `recovery_adopted=true`，避免普通 PMM 刷新立即退休。
+- 验证：新增预检测试 RED→GREEN；Tiny 前 hotfix 全文件 120 项通过，实际 `28e6df6` 镜像再次 120 项通过；主分支 cherry-pick `a203273` 后异步全文件 405 项通过。最终离线一次性写入 4 笔映射并合并 71 条其他开放订单接管记录，107 个开放订单 ID 全覆盖。10:27 UTC 启动后 4 笔 Binance 订单均 OPEN、零成交，恢复记录中的 4 个 owner 和 adopted=true 均持续存在，当前启动 BLOCK=0。
+- 提交与部署：hotfix `28e6df6`，实盘镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-28e6df6`。最终订单 ID 为 `x-MG43PCSNBR51a7459d8b317baf8e06`、`x-MG43PCSNBR16fc421cfbb1e87e11d9`、`x-MG43PCSNBRcf38fb01d69bbc9cca03`、`x-MG43PCSNBRea1b03b42c1ccc5b35b1`。完整订单快照位于 `/root/condor-backups/no-budget-tp-restore/20261201T102604Z/`。
+- 遗留问题：其他已关闭或无法对应的 TP 未恢复；4 笔恢复订单仍为 OPEN，不能称为成交或盈利。后续基线对照中有普通 BUY 成交和 SELL 策略撤单，不将其描述为全部订单原样冻结。
