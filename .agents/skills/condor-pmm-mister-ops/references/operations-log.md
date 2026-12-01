@@ -380,3 +380,13 @@
 - 验证：容器 16:49 UTC 启动并 running，实际运行类 `PMMisterLossExitConfig.model_fields` 不含 `tiny_enabled`，配置无任何 `tiny_*` 键。回退前 98 笔非终态订单在回退后按客户端订单 ID 全部仍存在，缺失 0；对照时共 114 笔（89 SELL OPEN、1 SELL PARTIALLY_FILLED、24 BUY OPEN），新增 16。当前启动文件日志 351 行、恢复 BLOCK=0。备份与前后订单快照位于 `/root/condor-backups/pre-tiny-rollback/20261130T164846Z/`。
 - 提交与部署：实盘已切换到 `hummingbot/pmm-mister-loss-exit:v2.17.0-recovery-legacy-cleanup`；只更新项目记忆，不回删仓库中的 Tiny 历史提交。
 - 遗留问题：当前启动日志仍出现 Binance `-2010` 余额不足，回退不解决资金占用问题；恢复后策略仍会按既有规则刷新和成交，不能把全部新增订单或成交归为盈利。
+
+
+## 2026-12-01：定位 BUY 有预算时远 TP 仍被撤销
+
+- 用户目标：检查实盘 `no_budget_retry_seconds=60`、`no_budget_tp_cancel_distance_pct=0.1` 下，为什么 BUY 有预算仍会有超过 10% 的订单消失。
+- 实际改动：只读核对运行配置、旧版预算代码和近期日志；未修改参数、代码、订单或容器。
+- 新发现：`OrderBudgetGuard` 的状态只按 Controller ID 隔离，预算错误没有记录方向；`get_no_budget_tp_cancel_action()` 只检查全局 `no_budget_paused` 和距离，不要求预算失败方向与 TP 释放的资产方向一致。任意方向成交还会调用 `note_fill()` 清除同一个全局暂停。因此 BUY 有预算、BUY 新单成功与 BUY TP 被撤销可以同时发生。每次新的预算错误更新 `paused_at` 后，还允许继续选择下一笔最远候选。
+- 验证：02:50:17 UTC 有 BUY `x-MG43PCSNBZCUT6618996221c7a9404` 创建成功，02:50:18 随即出现 `Cancel distant TP for no budget`，撤销 BUY TP `x-MG43PCSNBZCUT6618474b567629404`，距离 0.1094938726；02:52:09 也有同类 BUY 创建后远 TP 撤销。最近一笔明确的预算远 TP 撤销为 03:06:38，距离 0.1001908287，日志同时说明 `no replacement order was placed`。09:17 附近看到的普通撤单没有对应 `Cancel distant TP` 记录，应归类为策略刷新而非该预算功能。
+- 提交与部署：仅更新项目记忆，无部署或重启。
+- 遗留问题：需要方向化预算状态和候选过滤：BUY/USDT 不足只考虑撤销 BUY TP 释放 USDT，SELL/ZEC 不足只考虑撤销 SELL TP 释放 ZEC；`note_fill` 也应只解除对应方向暂停。若只需临时禁用该功能，可将距离参数设为 0，但这会关闭所有预算远 TP 撤销，本次未执行。

@@ -48,8 +48,9 @@
 
 ## 最近确认的实盘配置
 
-- `no_budget_tp_cancel_distance_pct: '0.05'`：预算不足时允许撤销距离超过 5% 的最远开放 TP。
+- `no_budget_tp_cancel_distance_pct: '0.1'`（2026-12-01 只读确认）：预算不足时允许撤销距离超过 10% 的最远开放 TP。
 - `no_budget_retry_seconds: 60`
+- 当前旧版预算暂停按 Controller ID 全局共享，不区分 BUY/SELL；任一侧预算不足都可能撤销另一侧符合条件的远 TP，任意成交也会清除全局暂停。因此 BUY 有预算或 BUY 成交不能阻止 BUY TP 被另一方向的预算错误触发撤销。这是方向隔离缺陷，不是 10% 距离阈值失效。
 - `HBOT_SKIP_ORDER_CANCELLATION_ON_SHUTDOWN=true`
 - 2026-11-29 只读配置快照：BUY/SELL 均为 2 档，spreads 为 `[0.0028, 0.0086]`，金额权重均为 `[2, 1]`；`total_amount_quote=17000`、`portfolio_allocation=0.018`、`min_order_amount_quote=5`、`tp_order_distance_tolerance_pct=0.003`、`max_active_executors_by_level=200`。
 - 增加档位只需扩展 spreads 和对应 amounts_pct，无需改代码。金额权重在全部 BUY/SELL 档位之间统一归一化；更多档位会降低单档金额并增加订单、恢复和 API 压力。`max_active_executors_by_level` 是每档限制，不是 Bot 总订单上限。
