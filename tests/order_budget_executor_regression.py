@@ -126,6 +126,52 @@ def test_loss_exit_order_is_allowed_during_budget_pause():
     assert executor._take_profit_limit_order is not None
 
 
+def test_loss_exit_failure_records_close_side_for_sell_entry():
+    OrderBudgetGuard.reset()
+    executor = make_executor(side=TradeType.SELL)
+    executor._loss_exit_orders["exit-order"] = MagicMock()
+    event = MarketOrderFailureEvent(
+        timestamp=100.0, order_id="exit-order", order_type=OrderType.LIMIT,
+        error_message="NO BUDGET",
+    )
+
+    executor.process_order_failed_event(None, executor.connectors["binance_paper_trade"], event)
+
+    assert OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.BUY)
+    assert not OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.SELL)
+
+
+def test_loss_exit_failure_records_close_side_for_buy_entry():
+    OrderBudgetGuard.reset()
+    executor = make_executor(side=TradeType.BUY)
+    executor._loss_exit_orders["exit-order"] = MagicMock()
+    event = MarketOrderFailureEvent(
+        timestamp=100.0, order_id="exit-order", order_type=OrderType.LIMIT,
+        error_message="NO BUDGET",
+    )
+
+    executor.process_order_failed_event(None, executor.connectors["binance_paper_trade"], event)
+
+    assert OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.SELL)
+    assert not OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.BUY)
+
+
+def test_take_profit_failure_records_close_side():
+    OrderBudgetGuard.reset()
+    executor = make_executor(side=TradeType.SELL)
+    executor._take_profit_limit_order = MagicMock()
+    executor._take_profit_limit_order.order_id = "tp-order"
+    event = MarketOrderFailureEvent(
+        timestamp=100.0, order_id="tp-order", order_type=OrderType.LIMIT,
+        error_message="NO BUDGET",
+    )
+
+    executor.process_order_failed_event(None, executor.connectors["binance_paper_trade"], event)
+
+    assert OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.BUY)
+    assert not OrderBudgetGuard.is_paused("bot-a", 101.0, side=TradeType.SELL)
+
+
 def test_filled_entry_with_open_tp_skips_entry_budget_preflight():
     OrderBudgetGuard.reset()
     executor = make_executor(side=TradeType.SELL)
