@@ -430,3 +430,13 @@
 - 验证：新增 SELL 入场/BUY 退出、BUY 入场/SELL 退出和 TP 失败 3 项测试，均在旧代码失败后转为通过。Tiny 前 hotfix 全文件 123 项通过，实际 `f64317a` 镜像再次 123 项通过；主分支 `52ea7ca` 异步全文件 408 项通过。
 - 提交与部署：hotfix `f64317a`，实盘镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-f64317a`。11:07 UTC 保留订单重建，恢复引导 adopted=0；部署前后均为 101 笔，缺失 0、新增 0。当前恢复 BLOCK=0，之前恢复的 4 笔 BUY TP 均保持 OPEN 和 adopted=true。备份位于 `/root/condor-backups/loss-exit-side-fix/20261201T110724Z/`。
 - 遗留问题：当前启动周期尚未自然出现平仓失败事件，方向行为由双向事件测试和实际镜像验证；普通市场成交与策略刷新仍继续。
+
+
+## 2026-12-01：检查 Condor 看不到买单的问题
+
+- 用户目标：检查 Bot 状态以及为什么看不到买单。
+- 实际改动：只读直查 Binance 开放订单、余额、配置、恢复日志和 Executor 订单归属；未修改订单、配置或容器。
+- 新发现：Binance 实际有 23 笔 BUY OPEN，但最高 BUY 836.73 属于 sell_0 的 TP，其他多数是 adopted 历史单，并非当前盘口入场。可用 USDT 约 7142，价格约 851.80，BUY 不是资金不足。当前启动恢复 BLOCK=0。最近新 BUY 为 11:35 UTC，后续存在成交或策略撤单。
+- 验证：按当前价计算 L1 新 BUY 约 849.41，其 TP 约 856.72；已有 SELL 858.86 距离约 0.2498%，小于 `tp_order_distance_tolerance_pct=0.003`，因此 L1 被预期 TP 同向检查过滤。L2 的对应距离约 0.836%，不被该规则过滤，但实时档位条件未读取，不能宣称已定位到另一参数。近期 SELL 侧仍有 ZEC 不足错误，方向修复后不能据此推断 BUY 被暂停。
+- 提交与部署：仅更新项目记忆，无部署或重启。
+- 遗留问题：Condor 展示与 Binance 实际订单需要区分；若需继续定位 L2，应读取 Controller 实时 `levels_to_execute` 和 `blocking_conditions`，而不是盲目调整预算或重启。
