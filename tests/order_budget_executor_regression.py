@@ -126,6 +126,25 @@ def test_loss_exit_order_is_allowed_during_budget_pause():
     assert executor._take_profit_limit_order is not None
 
 
+def test_filled_entry_with_open_tp_skips_entry_budget_preflight():
+    OrderBudgetGuard.reset()
+    executor = make_executor(side=TradeType.SELL)
+    executor._open_order = MagicMock()
+    executor._open_order.is_done = True
+    executor._take_profit_limit_order = MagicMock()
+    executor._take_profit_limit_order.is_open = True
+    adjusted_candidate = MagicMock()
+    adjusted_candidate.amount = Decimal("0")
+    executor.adjust_order_candidates = MagicMock(return_value=[adjusted_candidate])
+    executor.stop = MagicMock()
+
+    asyncio.run(executor.validate_sufficient_balance())
+
+    executor.stop.assert_not_called()
+    executor.adjust_order_candidates.assert_not_called()
+    assert executor.close_type is None
+
+
 def test_preflight_insufficient_balance_pauses_controller():
     OrderBudgetGuard.reset()
     executor = make_executor(no_budget_retry_seconds=30)

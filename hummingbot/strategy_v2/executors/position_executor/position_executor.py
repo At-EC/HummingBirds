@@ -1282,6 +1282,9 @@ class PositionExecutor(ExecutorBase):
                     self._trailing_stop_trigger_pct = net_pnl_pct - self.config.triple_barrier_config.trailing_stop.trailing_delta
 
     async def validate_sufficient_balance(self):
+        if (self._open_order and self._open_order.is_done
+                and self._take_profit_limit_order and self._take_profit_limit_order.is_open):
+            return
         if self.is_perpetual:
             order_candidate = PerpetualOrderCandidate(
                 trading_pair=self.config.trading_pair,
