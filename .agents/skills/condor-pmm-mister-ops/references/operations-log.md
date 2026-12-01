@@ -420,3 +420,13 @@
 - 验证：隔离事件复现中，原始 SELL 入场对应 BUY 平仓，失败预算被记录为 SELL；原始 BUY 入场对应 SELL 平仓，失败预算被记录为 BUY。正确方向应分别为 BUY 和 SELL。该错误可能使方向化 no-budget 再次暂停或撤销错误一侧的订单。
 - 提交与部署：仅更新项目记忆，无部署或重启。
 - 遗留问题：应按失败订单身份确定方向：open_order 使用 config.side；take_profit/close/loss_exit 使用 close_order_side，并补充双向失败事件测试后再部署。
+
+
+## 2026-12-01：修复并部署平仓失败预算方向
+
+- 用户目标：立即修复 loss exit／TP 平仓失败方向误判并部署。
+- 实际改动：`process_order_failed_event()` 先按订单身份判断方向：open_order 保持 config.side；take_profit_order、close_order 或 loss_exit_orders 使用 close_order_side，再调用 `note_no_budget`。主分支合并保留 `config.tiny is None` 的既有预算隔离。
+- 新发现：主分支与 Tiny 前 hotfix 在该事件入口只有 Tiny 条件差异，修复可共用；无需改变 loss exit 激活、锁或冷却逻辑。
+- 验证：新增 SELL 入场/BUY 退出、BUY 入场/SELL 退出和 TP 失败 3 项测试，均在旧代码失败后转为通过。Tiny 前 hotfix 全文件 123 项通过，实际 `f64317a` 镜像再次 123 项通过；主分支 `52ea7ca` 异步全文件 408 项通过。
+- 提交与部署：hotfix `f64317a`，实盘镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-f64317a`。11:07 UTC 保留订单重建，恢复引导 adopted=0；部署前后均为 101 笔，缺失 0、新增 0。当前恢复 BLOCK=0，之前恢复的 4 笔 BUY TP 均保持 OPEN 和 adopted=true。备份位于 `/root/condor-backups/loss-exit-side-fix/20261201T110724Z/`。
+- 遗留问题：当前启动周期尚未自然出现平仓失败事件，方向行为由双向事件测试和实际镜像验证；普通市场成交与策略刷新仍继续。

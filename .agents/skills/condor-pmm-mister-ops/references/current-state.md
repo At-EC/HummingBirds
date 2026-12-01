@@ -18,7 +18,7 @@
 
 - SSH 主机：`root@103.193.150.25`；使用本地既有密钥和 `known_hosts`，秘密不进入仓库。
 - Bot 容器：`bot_20261126161333-20261126-161343`
-- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-28e6df6`（2026-12-01 10:27 UTC 起；包含方向预算隔离和已成交入场预算预检修复，不包含 Tiny）。
+- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-f64317a`（2026-12-01 11:07 UTC 起；包含方向预算、恢复预检和平仓失败方向修复，不包含 Tiny）。
 - Controller：`pmm_mister_loss_exit`
 - Controller 配置 ID：`pmm_mister_loss_exit_sample`
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
@@ -53,7 +53,7 @@
 - `no_budget_retry_seconds: 60`
 - 自 2026-12-01 09:45 UTC 部署 `daecf16` 起，预算暂停、成交恢复、新入场和远 TP 候选均按方向隔离：BUY/USDT 不足只影响 BUY 单及 BUY TP，SELL/ZEC 不足只影响 SELL 单及 SELL TP；无方向旧调用保留兼容。hotfix 全文件 119 项通过，主分支合并后 404 项通过。
 - 本次部署前 100 笔基线订单全部保留，缺失 0；对照时 101 笔、新增 1，当前恢复 BLOCK=0。备份与快照位于 `/root/condor-backups/no-budget-direction/20261201T094538Z/`。当前启动周期尚无自然方向化远 TP 撤销事件，继续观察真实预算场景。
-- 2026-12-01 loss exit 只读检查：`trigger_pct=0.2`、激活持续 3600 秒、冷却 1800 秒、offset 0.001；当前无活跃锁。最大浮亏优先和单退出锁是设计行为，激活刻意不被 no-budget 暂停阻止。已确认另一处方向缺陷：TP/close/loss exit 平仓失败仍按原入场方向调用 `note_no_budget`，隔离复现为 SELL→BUY 记录 SELL、BUY→SELL 记录 BUY，可能再次影响错误方向的预算暂停与远 TP 撤销；尚未修复。
+- 2026-12-01 loss exit 只读检查：`trigger_pct=0.2`、激活持续 3600 秒、冷却 1800 秒、offset 0.001；当前无活跃锁。最大浮亏优先和单退出锁是设计行为，激活刻意不被 no-budget 暂停阻止。`f64317a` 已修复平仓失败方向：open_order 使用 config.side，TP/close/loss_exit 使用 close_order_side；hotfix 123 项、主分支 408 项测试通过。部署前后均为 101 笔订单，缺失 0，4 笔恢复 TP 保持 OPEN。
 - `HBOT_SKIP_ORDER_CANCELLATION_ON_SHUTDOWN=true`
 - 2026-11-29 只读配置快照：BUY/SELL 均为 2 档，spreads 为 `[0.0028, 0.0086]`，金额权重均为 `[2, 1]`；`total_amount_quote=17000`、`portfolio_allocation=0.018`、`min_order_amount_quote=5`、`tp_order_distance_tolerance_pct=0.003`、`max_active_executors_by_level=200`。
 - 增加档位只需扩展 spreads 和对应 amounts_pct，无需改代码。金额权重在全部 BUY/SELL 档位之间统一归一化；更多档位会降低单档金额并增加订单、恢复和 API 压力。`max_active_executors_by_level` 是每档限制，不是 Bot 总订单上限。
