@@ -669,9 +669,9 @@ class PositionExecutor(ExecutorBase):
         else:
             return True
 
-    def _order_creation_allowed(self, amount, price, allow_during_no_budget=False):
+    def _order_creation_allowed(self, amount, price, allow_during_no_budget=False, side=None):
         now = self._strategy.current_timestamp
-        if not allow_during_no_budget and OrderBudgetGuard.is_paused(self.config.controller_id, now):
+        if not allow_during_no_budget and OrderBudgetGuard.is_paused(self.config.controller_id, now, side=side):
             return False
         allowed, reason = OrderBudgetGuard.check_minimum(
             self.config.controller_id, amount, price, self.config.min_order_amount_quote
@@ -689,7 +689,7 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
-        if not self._order_creation_allowed(self.config.amount, self.entry_price):
+        if not self._order_creation_allowed(self.config.amount, self.entry_price, side=self.config.side):
             return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
@@ -836,7 +836,9 @@ class PositionExecutor(ExecutorBase):
         is_loss_exit_order = (self._loss_exit is not None
                               and self._loss_exit.state in (LossExitState.ACTIVATING, LossExitState.ACTIVE)
                               and self._loss_exit_activated)
-        if not self._order_creation_allowed(order_amount, order_price, allow_during_no_budget=is_loss_exit_order):
+        if not self._order_creation_allowed(
+                order_amount, order_price, allow_during_no_budget=is_loss_exit_order,
+                side=self.close_order_side):
             return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
@@ -1023,7 +1025,7 @@ class PositionExecutor(ExecutorBase):
         _total_executed_amount_backup, that can be used if the InFlightOrder
         is not available.
         """
-        OrderBudgetGuard.note_fill(self.config.controller_id)
+        OrderBudgetGuard.note_fill(self.config.controller_id, side=event.trade_type)
         if self._is_paper_trade():
             order = self._paper_trade_orders.get(event.order_id)
             if order is not None:
@@ -1136,6 +1138,7 @@ class PositionExecutor(ExecutorBase):
                 self._strategy.current_timestamp,
                 self.config.no_budget_retry_seconds,
                 message,
+                side=self.config.side,
             )
         if self._is_paper_trade():
             self._update_paper_trade_order_state(event, OrderState.FAILED)
@@ -1307,6 +1310,7 @@ class PositionExecutor(ExecutorBase):
                 self._strategy.current_timestamp,
                 self.config.no_budget_retry_seconds,
                 message,
+                side=self.config.side,
             )
             self.logger().error(message)
             self.stop()

@@ -61,6 +61,16 @@ def test_budget_pause_blocks_new_executor_but_not_loss_exit_activation():
     assert controller.get_loss_exit_activation_action() is not None
 
 
+def test_budget_pause_only_blocks_same_side_new_executor():
+    OrderBudgetGuard.reset()
+    config = make_config(min_order_amount_quote="10", no_budget_retry_seconds=300)
+    controller = make_controller(config)
+    OrderBudgetGuard.note_no_budget(config.id, 100.0, 300, "sell budget", side=TradeType.SELL)
+
+    assert controller.get_executor_config("buy_0", Decimal("10"), Decimal("1")) is not None
+    assert controller.get_executor_config("sell_0", Decimal("10"), Decimal("1")) is None
+
+
 def test_config_is_forwarded_to_executor_config():
     OrderBudgetGuard.reset()
     controller = make_controller(make_config(min_order_amount_quote="12.5", no_budget_retry_seconds=45))

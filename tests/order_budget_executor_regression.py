@@ -87,13 +87,28 @@ def test_loss_exit_minimum_does_not_hold_or_complete_position():
     executor._loss_exit.mark_order_placed.assert_not_called()
 
 
-def test_no_budget_pauses_tp_and_fill_recovers():
+def test_open_budget_failure_does_not_pause_opposite_tp_side():
     OrderBudgetGuard.reset()
     executor = make_executor(no_budget_retry_seconds=300)
     executor.process_order_failed_event(None, executor.connectors["binance_paper_trade"], budget_failure())
+
+    executor.place_take_profit_limit_order(amount=Decimal("1"), price=Decimal("100"))
+
+    assert executor._take_profit_limit_order is not None
+
+
+def test_tp_pause_and_fill_recovery_are_directional():
+    OrderBudgetGuard.reset()
+    executor = make_executor(no_budget_retry_seconds=300)
+    OrderBudgetGuard.note_no_budget("bot-a", 100.0, 300, "sell budget", side=TradeType.SELL)
     executor.place_take_profit_limit_order(amount=Decimal("1"), price=Decimal("100"))
     assert executor._take_profit_limit_order is None
+
     executor.process_order_filled_event(None, executor.connectors["binance_paper_trade"], filled_event())
+    executor.place_take_profit_limit_order(amount=Decimal("1"), price=Decimal("100"))
+    assert executor._take_profit_limit_order is None
+
+    OrderBudgetGuard.note_fill("bot-a", side=TradeType.SELL)
     executor.place_take_profit_limit_order(amount=Decimal("1"), price=Decimal("100"))
     assert executor._take_profit_limit_order is not None
 
