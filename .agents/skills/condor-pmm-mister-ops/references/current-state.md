@@ -53,6 +53,7 @@
 - `no_budget_retry_seconds: 60`
 - 自 2026-12-01 09:45 UTC 部署 `daecf16` 起，预算暂停、成交恢复、新入场和远 TP 候选均按方向隔离：BUY/USDT 不足只影响 BUY 单及 BUY TP，SELL/ZEC 不足只影响 SELL 单及 SELL TP；无方向旧调用保留兼容。hotfix 全文件 119 项通过，主分支合并后 404 项通过。
 - 本次部署前 100 笔基线订单全部保留，缺失 0；对照时 101 笔、新增 1，当前恢复 BLOCK=0。备份与快照位于 `/root/condor-backups/no-budget-direction/20261201T094538Z/`。当前启动周期尚无自然方向化远 TP 撤销事件，继续观察真实预算场景。
+- 2026-12-01 loss exit 只读检查：`trigger_pct=0.2`、激活持续 3600 秒、冷却 1800 秒、offset 0.001；当前无活跃锁。最大浮亏优先和单退出锁是设计行为，激活刻意不被 no-budget 暂停阻止。已确认另一处方向缺陷：TP/close/loss exit 平仓失败仍按原入场方向调用 `note_no_budget`，隔离复现为 SELL→BUY 记录 SELL、BUY→SELL 记录 BUY，可能再次影响错误方向的预算暂停与远 TP 撤销；尚未修复。
 - `HBOT_SKIP_ORDER_CANCELLATION_ON_SHUTDOWN=true`
 - 2026-11-29 只读配置快照：BUY/SELL 均为 2 档，spreads 为 `[0.0028, 0.0086]`，金额权重均为 `[2, 1]`；`total_amount_quote=17000`、`portfolio_allocation=0.018`、`min_order_amount_quote=5`、`tp_order_distance_tolerance_pct=0.003`、`max_active_executors_by_level=200`。
 - 增加档位只需扩展 spreads 和对应 amounts_pct，无需改代码。金额权重在全部 BUY/SELL 档位之间统一归一化；更多档位会降低单档金额并增加订单、恢复和 API 压力。`max_active_executors_by_level` 是每档限制，不是 Bot 总订单上限。

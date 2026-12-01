@@ -410,3 +410,13 @@
 - 验证：新增预检测试 RED→GREEN；Tiny 前 hotfix 全文件 120 项通过，实际 `28e6df6` 镜像再次 120 项通过；主分支 cherry-pick `a203273` 后异步全文件 405 项通过。最终离线一次性写入 4 笔映射并合并 71 条其他开放订单接管记录，107 个开放订单 ID 全覆盖。10:27 UTC 启动后 4 笔 Binance 订单均 OPEN、零成交，恢复记录中的 4 个 owner 和 adopted=true 均持续存在，当前启动 BLOCK=0。
 - 提交与部署：hotfix `28e6df6`，实盘镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-28e6df6`。最终订单 ID 为 `x-MG43PCSNBR51a7459d8b317baf8e06`、`x-MG43PCSNBR16fc421cfbb1e87e11d9`、`x-MG43PCSNBRcf38fb01d69bbc9cca03`、`x-MG43PCSNBRea1b03b42c1ccc5b35b1`。完整订单快照位于 `/root/condor-backups/no-budget-tp-restore/20261201T102604Z/`。
 - 遗留问题：其他已关闭或无法对应的 TP 未恢复；4 笔恢复订单仍为 OPEN，不能称为成交或盈利。后续基线对照中有普通 BUY 成交和 SELL 策略撤单，不将其描述为全部订单原样冻结。
+
+
+## 2026-12-01：检查 loss exit 是否存在同类预算方向问题
+
+- 用户目标：检查 `loss_exit_trigger_pct=0.2`、激活延迟 3600 秒、冷却 1800 秒、offset 0.001 下，loss exit 是否有类似 no-budget 的方向问题。
+- 实际改动：只读核对配置、恢复锁、近期日志和 Controller/Executor 代码，并在无网络隔离进程中复现平仓失败事件；未修改代码、配置、订单或容器。
+- 新发现：最大浮亏优先和 Controller 单退出锁属于已确认设计，不是缺陷；激活刻意允许在预算暂停期间执行，活跃退出锁也会阻止 no-budget 选择同一 TP。当前恢复记录无锁，近期没有实际 loss exit 激活日志。另一处方向缺陷被确认：`process_order_failed_event()` 对所有失败统一传入 `side=self.config.side`，未区分原始入场单与 TP/close/loss exit 平仓单。
+- 验证：隔离事件复现中，原始 SELL 入场对应 BUY 平仓，失败预算被记录为 SELL；原始 BUY 入场对应 SELL 平仓，失败预算被记录为 BUY。正确方向应分别为 BUY 和 SELL。该错误可能使方向化 no-budget 再次暂停或撤销错误一侧的订单。
+- 提交与部署：仅更新项目记忆，无部署或重启。
+- 遗留问题：应按失败订单身份确定方向：open_order 使用 config.side；take_profit/close/loss_exit 使用 close_order_side，并补充双向失败事件测试后再部署。
