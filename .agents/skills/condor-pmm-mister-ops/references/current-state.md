@@ -18,7 +18,7 @@
 
 - SSH 主机：`root@103.193.150.25`；使用本地既有密钥和 `known_hosts`，秘密不进入仓库。
 - Bot 容器：`bot_20261126161333-20261126-161343`
-- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-recovery-legacy-cleanup`（2026-11-30 16:49 UTC 起按用户要求回退到 Tiny 前版本，对应 `784ef79`）。
+- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-daecf16`（2026-12-01 09:45 UTC 起；基于 Tiny 前 `784ef79` 的方向预算 hotfix `daecf16`，不包含 Tiny）。
 - Controller：`pmm_mister_loss_exit`
 - Controller 配置 ID：`pmm_mister_loss_exit_sample`
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
@@ -50,7 +50,8 @@
 
 - `no_budget_tp_cancel_distance_pct: '0.1'`（2026-12-01 只读确认）：预算不足时允许撤销距离超过 10% 的最远开放 TP。
 - `no_budget_retry_seconds: 60`
-- 当前旧版预算暂停按 Controller ID 全局共享，不区分 BUY/SELL；任一侧预算不足都可能撤销另一侧符合条件的远 TP，任意成交也会清除全局暂停。因此 BUY 有预算或 BUY 成交不能阻止 BUY TP 被另一方向的预算错误触发撤销。这是方向隔离缺陷，不是 10% 距离阈值失效。
+- 自 2026-12-01 09:45 UTC 部署 `daecf16` 起，预算暂停、成交恢复、新入场和远 TP 候选均按方向隔离：BUY/USDT 不足只影响 BUY 单及 BUY TP，SELL/ZEC 不足只影响 SELL 单及 SELL TP；无方向旧调用保留兼容。hotfix 全文件 119 项通过，主分支合并后 404 项通过。
+- 本次部署前 100 笔基线订单全部保留，缺失 0；对照时 101 笔、新增 1，当前恢复 BLOCK=0。备份与快照位于 `/root/condor-backups/no-budget-direction/20261201T094538Z/`。当前启动周期尚无自然方向化远 TP 撤销事件，继续观察真实预算场景。
 - `HBOT_SKIP_ORDER_CANCELLATION_ON_SHUTDOWN=true`
 - 2026-11-29 只读配置快照：BUY/SELL 均为 2 档，spreads 为 `[0.0028, 0.0086]`，金额权重均为 `[2, 1]`；`total_amount_quote=17000`、`portfolio_allocation=0.018`、`min_order_amount_quote=5`、`tp_order_distance_tolerance_pct=0.003`、`max_active_executors_by_level=200`。
 - 增加档位只需扩展 spreads 和对应 amounts_pct，无需改代码。金额权重在全部 BUY/SELL 档位之间统一归一化；更多档位会降低单档金额并增加订单、恢复和 API 压力。`max_active_executors_by_level` 是每档限制，不是 Bot 总订单上限。

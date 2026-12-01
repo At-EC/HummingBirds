@@ -390,3 +390,13 @@
 - 验证：02:50:17 UTC 有 BUY `x-MG43PCSNBZCUT6618996221c7a9404` 创建成功，02:50:18 随即出现 `Cancel distant TP for no budget`，撤销 BUY TP `x-MG43PCSNBZCUT6618474b567629404`，距离 0.1094938726；02:52:09 也有同类 BUY 创建后远 TP 撤销。最近一笔明确的预算远 TP 撤销为 03:06:38，距离 0.1001908287，日志同时说明 `no replacement order was placed`。09:17 附近看到的普通撤单没有对应 `Cancel distant TP` 记录，应归类为策略刷新而非该预算功能。
 - 提交与部署：仅更新项目记忆，无部署或重启。
 - 遗留问题：需要方向化预算状态和候选过滤：BUY/USDT 不足只考虑撤销 BUY TP 释放 USDT，SELL/ZEC 不足只考虑撤销 SELL TP 释放 ZEC；`note_fill` 也应只解除对应方向暂停。若只需临时禁用该功能，可将距离参数设为 0，但这会关闭所有预算远 TP 撤销，本次未执行。
+
+
+## 2026-12-01：方向化预算保护并部署 Tiny 前 hotfix
+
+- 用户目标：立即修复 BUY 有预算时仍撤销另一侧远 TP 的问题，不带回 Tiny。
+- 实际改动：从 `784ef79` 建立独立 `fix/no-budget-direction-pre-tiny` 工作区。`OrderBudgetGuard` 增加按方向保存的暂停、恢复和快照，同时保留无方向旧调用的兼容；普通 Executor 入场/TP 下单、预算错误和成交恢复传入对应方向；Controller 新入场只检查同方向暂停，远 TP 候选只接受 TP 方向与预算暂停方向匹配的订单，并按方向记录每次暂停已处理的撤销。遥测 `no_budget_side` 输出字符串，避免 Condor JSON 序列化问题。
+- 新发现：默认 `pytest tests` 只收集 `test_*.py`，不会收集 `*_regression.py`，因此不能把默认 45 项称为全部文件。完整验证必须显式包含 `tests/*_regression.py tests/test_*.py`；含异步用例的主开发分支还需要 `--asyncio-mode=auto`。
+- 验证：旧版基线 45 项通过。新增 6 个方向测试先在旧代码失败，其中 5 个因缺少 side API、1 个直接复现 BUY 入场失败后 SELL TP 被全局暂停；修复后目标 25 项通过。方向遥测断言也先失败再转为通过。Tiny 前 hotfix 全文件 119 项通过，实际 `daecf16` 镜像再次全文件 119 项通过。主分支 cherry-pick 为 `aeb4ca8`，保留 Tiny 自身预算隔离条件，全文件异步模式 404 项通过。
+- 提交与部署：hotfix 提交 `daecf16`，镜像 `hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-daecf16`。09:45 UTC 保留订单重建实盘，恢复引导补登记 2 笔；部署前 100 笔基线全部保留，缺失 0，对照时共 101 笔、新增 1。当前恢复 BLOCK=0，无 Tiny 配置或运行字段。独立进程验证 SELL 暂停时 BUY_PAUSED=False、SELL_PAUSED=True、方向字段 SELL。备份与快照位于 `/root/condor-backups/no-budget-direction/20261201T094538Z/`。
+- 遗留问题：部署后当前启动周期尚无自然 `Cancel distant TP for no budget` 事件，方向行为已有单元和镜像证据，但仍需等待真实多方向预算场景继续观察；普通策略刷新和资金不足并未被移除。
