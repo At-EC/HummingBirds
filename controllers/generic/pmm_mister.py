@@ -22,6 +22,19 @@ from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction,
 from hummingbot.strategy_v2.utils.common import parse_comma_separated_list, parse_enum_value
 
 
+def standard_executor_info(executor) -> bool:
+    """Return whether an executor belongs to the ordinary PMM level lifecycle."""
+    return not tiny_executor_info(executor)
+
+
+def tiny_executor_info(executor) -> bool:
+    """Identify Tiny executors without including their exposure in PMM level state."""
+    info = getattr(executor, "custom_info", {}) or {}
+    if info.get("tiny_managed", False):
+        return True
+    return getattr(getattr(executor, "config", None), "tiny", None) is not None
+
+
 class PMMisterConfig(ControllerConfigBase):
     """
     Advanced PMM (Pure Market Making) controller with sophisticated position management.
@@ -252,6 +265,10 @@ class PMMister(ControllerBase):
     - Breakeven awareness for dynamic parameter adjustment
     - Separate buy/sell cooldown and effectivization times
     """
+
+    @staticmethod
+    def _skip_refresh_and_effectivization(executor) -> bool:
+        return bool(executor.custom_info.get("recovery_adopted", False))
 
     def __init__(self, config: PMMisterConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
@@ -594,6 +611,8 @@ class PMMister(ControllerBase):
         # -- 1. Group executors by level_id in a single pass -----------------
         executors_by_level: Dict[str, list] = defaultdict(list)
         for e in self.executors_info:
+            if not standard_executor_info(e):
+                continue
             level_id = e.custom_info.get("level_id")
             if level_id:
                 executors_by_level[level_id].append(e)
@@ -725,6 +744,10 @@ class PMMister(ControllerBase):
         }
 
         for e in self.executors_info:
+            if not standard_executor_info(e):
+                continue
+            if self._skip_refresh_and_effectivization(e):
+                continue
             if not e.is_active or e.is_trading:
                 continue
 
@@ -779,6 +802,10 @@ class PMMister(ControllerBase):
         }
 
         for e in self.executors_info:
+            if not standard_executor_info(e):
+                continue
+            if self._skip_refresh_and_effectivization(e):
+                continue
             if not (e.is_active and e.is_trading):
                 continue
 

@@ -107,7 +107,7 @@ release/pmm-loss-exit-overlay.tar.gz.sha256
 成功输出包含：
 
 ```text
-Runtime files: 11
+Runtime files: 22
 Update verified successfully.
 ```
 
@@ -208,9 +208,10 @@ python3 scripts/condor_recreate.py --container BOT_NAME --yes --live
 | `loss_exit_offset_pct` | `0.001` | 退出限价单距离当前盘口 0.1% |
 | `loss_exit_cooldown_seconds` | `60` | 同一退出订单两次实际重挂的最小间隔 |
 | `loss_exit_activation_delay_seconds` | `60` | 浮亏必须连续满足 60 秒才可成为候选 |
-| `tp_order_distance_tolerance_pct` | `0.001` | 新挂单与开放 TP，或其成交后预期 TP 与已有同向开放 TP，距离小于 0.1% 时跳过该档位；`0` 禁用 |
+| `tp_order_distance_tolerance_pct` | `0.001` | 新挂单成交后的预期 TP 与已有同向开放 TP 距离小于 0.1% 时跳过该档位；`0` 禁用 |
 | `min_order_amount_quote` | `10` | 最低下单名义金额（quote），低于时跳过；`0` 禁用 |
 | `no_budget_retry_seconds` | `300` | 明确预算错误后的暂停秒数；成交立即恢复，亏损退出激活与退出 TP 豁免 |
+| `no_budget_tp_cancel_distance_pct` | `0` | 预算不足时只撤销超过该距离的最远 TP，转入 POSITION_HOLD 且不重挂；`0` 禁用 |
 | `buy_position_effectivization_time` | `120` | BUY TP 有效秒数，到期优先撤单并进入 POSITION_HOLD |
 | `sell_position_effectivization_time` | `120` | SELL TP 有效秒数，到期优先撤单并进入 POSITION_HOLD |
 
@@ -352,3 +353,109 @@ python3 -m unittest discover -s tests -p 'test_condor_login.py' -v
 ```
 
 该目录仅保存工具和测试，不运行后台服务。日常登录仍在本地 Windows 机器运行脚本。现有 `/root/HummingBirds`、Condor 服务和 Bot 不因登录工具更新而改变。
+
+
+## 11. 保留开放订单与重启恢复（开发分支）
+
+本功能只适用于 `pmm_mister_loss_exit`、Binance 现货和受支持的恢复适配器。默认停止行为不变，仍撤销开放订单；不要将 `SIGKILL` 作为部署方式。
+
+### 前置条件
+
+- 当前容器和目标镜像都包含恢复组件。
+- 第一次升级到恢复版本时，必须使用默认撤单更新；之后才可使用保留订单更新。
+- 保留订单更新前必须通过全部 Paper 场景和只读订单检查。
+- 对账完成前不会创建新订单或激活亏损退出。
+
+`binance_paper_trade` 使用专用恢复适配器：从当前 Bot `data/bot/meta.json` 读取明确的 SQLite 路径，并与恢复 JSON 交叉核对订单状态和成交 ID。Paper 进程消失后，OPEN/PARTIALLY_FILLED 订单按 CANCELED 恢复；未成交入场可重新挂出，Tiny TP 只按剩余数量续挂。缺少 Created、出现额外成交、金额或状态不一致时进入 BLOCKED，不得改用目录扫描猜测数据库。
+
+### 显式保留订单停止
+
+```bash
+hbot stop --keep-open-orders
+```
+
+普通 `hbot stop` 和 SIGTERM 仍撤销开放订单。保留订单停止使用独立信号并调用 `skip_order_cancellation=True`。
+
+### 保留订单重建
+
+Paper：
+
+```bash
+python3 scripts/condor_recreate.py \
+  --container BOT_NAME --keep-open-orders --yes
+```
+
+实盘必须同时确认：
+
+```bash
+python3 scripts/condor_recreate.py \
+  --container BOT_NAME --keep-open-orders --yes --live
+```
+
+如果原容器或目标镜像缺少恢复组件，脚本会拒绝执行。不得绕过该检查。
+
+### 恢复状态
+
+- `READY`：订单和持仓对账完成，可以恢复交易。
+- `RECONCILING`：正在查询和恢复，不挂新单。
+- `BLOCKED`：存在 UNKNOWN、数量不一致、未跟踪订单或保存失败，不挂新单，也不激活亏损退出。
+
+只读诊断：
+
+```bash
+python3 scripts/condor_recovery_check.py --container BOT_NAME
+```
+
+该命令只读取恢复记录和交易所订单，不写状态、不撤单、不挂单。
+
+### 安全限制
+
+- 首版不支持其他 Connector 或多个 Controller 交叉管理同一交易对。
+- 停止期间全部成交的 TP 不会重挂；部分成交只恢复剩余数量。
+- 外部撤单进入 POSITION_HOLD 收尾，不自动创建新 TP。
+- 不兼容的旧镜像不能用于保留订单回滚；回滚目标也必须包含恢复组件。
+- Paper Trade 的进程内模拟订单不能完全代表交易所真实订单，实盘前仍需 Binance 只读适配器验证和明确批准。
+
+
+## 12. 项目技能与持续记忆
+
+项目级技能位于 `.agents/skills/condor-pmm-mister-ops/`。后续进行策略修改、Condor 部署、订单恢复、只读检查或故障排查时，先阅读该技能引用的当前状态与操作日志。
+
+- `references/current-state.md`：记录最近验证的环境、配置、部署状态和已知限制。
+- `references/operations-log.md`：追加记录每次用户目标、实际改动、新发现、验证、提交部署和遗留问题。
+
+每次任务完成后同步更新记忆并提交。历史状态必须带验证时间，秘密值不得写入记忆或仓库；历史快照不能替代当前实测。
+
+## 13. Tiny L1 生命周期、恢复与授权边界
+
+Tiny 默认 `tiny_enabled: false`。关闭时不创建 Tiny Executor 或订单，普通 L1 行为保持不变。`tests/paper_tiny_cycle_regression.py` 使用真实 Controller 决策、Orchestrator 动作路由和 PositionExecutor Paper 事件处理，以确定性事件验证生命周期；它不是实际 Paper 市场成交证明，更不是 Binance 实盘成交证明。
+
+### 参数约束
+
+| 参数 | 约束与风险 |
+|---|---|
+| `tiny_buy_spread` / `tiny_sell_spread` | 必须大于 0，且分别严格小于 `buy_spreads[0]` / `sell_spreads[0]`；量化后的 Tiny 入场价仍须严格位于当前 L1 买卖价之间。 |
+| `tiny_buy_amount_quote` / `tiny_sell_amount_quote` | 必须大于 0；量化后的数量和名义金额必须满足 `min_order_amount_quote` 及交易规则，否则跳过 Tiny，不阻断普通 L1。 |
+| `tiny_take_profit` | 必须大于 0；Tiny TP 位于 L1 范围内时保留原订单。 |
+| `tiny_cooldown_time` | 必须大于或等于 0，单位为秒。 |
+| `tiny_order_type` | 非 Paper 允许 `LIMIT` 或 `LIMIT_MAKER`；Paper 必须使用 `LIMIT`，因为 PaperTradeExchange 不支持 LIMIT_MAKER 订单簿生命周期。 |
+
+示例保持默认关闭，其 L1 spread 为 `0.0005`、Tiny spread 为 `0.001`，两者不满足启用条件。启用前必须显式调整并复核这组参数，不能只把 `tiny_enabled` 改为 `true`。
+
+### 冷却与新 L1 双重门控
+
+任一侧 Tiny TP 完整收尾、或合并完成后，新一轮 Tiny 入场必须同时满足：当前时间达到 `cooldown_until`，以及当前 L1 generation 严格大于上一轮记录的 generation。只等待冷却、只刷新价格、或重复使用同一 L1 generation 都不会创建新 Tiny 对。首次任一侧成交后会对两侧 entry 发出收尾动作；两侧都成交则保持 `DUAL_EXIT`，直到两侧实际 TP 都完成。
+
+### 价格不变合并与排队风险
+
+仅当父 L1 已成交且 Tiny TP 超出当前 L1 范围时才准备合并。流程先撤销 Tiny TP 并按实际剩余数量对账，再撤销父 L1 原 TP，以**原 L1 TP 价格**重挂合并后的精确剩余数量。价格不变不代表订单不变：订单 ID 会改变，原排队位置可能丢失，新订单可能排队靠后或无法成交。不得把合并理解为保留原订单优先级，也不得用目标数量代替实际成交后的剩余数量。
+
+合并后 Tiny 不再保留独立退出单，继承父 L1 的 TP、early stop、loss exit、POSITION_HOLD、effectivization 和统一风控。退出成交按虚拟 lot 分配，但合并订单的总剩余数量必须等于 L1 与 Tiny 各 lot 剩余数量之和。
+
+### 保留订单重启核对
+
+恢复完成前不得创建新订单或激活亏损退出。合并中重启必须同时核对 Tiny `cycle_id`、`merge_id`、源/父 Executor ID、原订单 ID、撤单 ID、替代 TP 订单 ID，以及各订单的方向、状态、价格和实际剩余数量；不能只凭 state 字段判定安全。`RECONCILE` 或 `BLOCKED` 应先人工对账，不得盲目重放 merge/finalize/restore。恢复后重复 merge 不得再次撤单或增加数量，finalize 必须等到父 L1 替代 TP 已确认开放。
+
+### 部署授权边界
+
+先在真实 `binance_paper_trade` 运行环境完成完整 Paper 验证，再执行备份、开放订单与持仓基线、接管标记检查、保留订单重启和逐笔订单对照。只有用户明确提供并确认实盘 Tiny 参数、资金与最大回撤限制，并明确批准部署后，才可将 `tiny_enabled=true` 用于小资金实盘；测试通过、镜像构建成功或 Paper 配置存在均不构成实盘授权。实盘后仍需持续核对订单和日志，且不得将开发镜像标签直接视为生产批准。

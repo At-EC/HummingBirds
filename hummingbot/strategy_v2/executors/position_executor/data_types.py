@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
+from hummingbot.strategy_v2.executors.position_executor.tiny import TinyExecutionConfig
 from hummingbot.strategy_v2.executors.validation import (
     require_all_positive,
     require_at_least,
@@ -108,6 +109,7 @@ class PositionExecutorConfig(ExecutorConfigBase):
     level_id: Optional[str] = None
     min_order_amount_quote: Decimal = Field(default=Decimal("0"), ge=0)
     no_budget_retry_seconds: int = Field(default=300, ge=1)
+    tiny: Optional[TinyExecutionConfig] = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @model_validator(mode="after")

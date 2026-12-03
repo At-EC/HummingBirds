@@ -15,6 +15,8 @@ def make_config(**overrides):
         "controller_type": "generic",
         "connector_name": "binance_paper_trade",
         "trading_pair": "BTC-USDT",
+        "open_order_type": OrderType.LIMIT,
+        "take_profit_order_type": OrderType.LIMIT,
     }
     values.update(overrides)
     return PMMisterLossExitConfig(**values)
@@ -28,6 +30,7 @@ def make_controller(config):
     controller.executors_info = []
     controller._global_close_phase = None
     controller._loss_exit_runtime_owns_record = False
+    controller.recovery_state = "DISABLED"
     return controller
 
 
@@ -58,6 +61,16 @@ def test_budget_pause_blocks_new_executor_but_not_loss_exit_activation():
     OrderBudgetGuard.note_no_budget(config.id, 100.0, 300, "no budget")
     assert controller.get_executor_config("buy_0", Decimal("10"), Decimal("1")) is None
     assert controller.get_loss_exit_activation_action() is not None
+
+
+def test_budget_pause_only_blocks_same_side_new_executor():
+    OrderBudgetGuard.reset()
+    config = make_config(min_order_amount_quote="10", no_budget_retry_seconds=300)
+    controller = make_controller(config)
+    OrderBudgetGuard.note_no_budget(config.id, 100.0, 300, "sell budget", side=TradeType.SELL)
+
+    assert controller.get_executor_config("buy_0", Decimal("10"), Decimal("1")) is not None
+    assert controller.get_executor_config("sell_0", Decimal("10"), Decimal("1")) is None
 
 
 def test_config_is_forwarded_to_executor_config():
@@ -108,14 +121,14 @@ def test_expected_tp_ignores_opposite_direction_open_tps():
     assert controller.get_executor_config("buy_0", Decimal("100"), Decimal("1")) is not None
 
 
-def test_entry_tp_distance_boundary_and_disable_behavior():
+def test_entry_price_filter_removed_but_boundary_and_disable_still_work():
     OrderBudgetGuard.reset()
     controller = make_controller(make_config(
         tp_order_distance_tolerance_pct="0.001",
         take_profit="0.01",
     ))
     add_open_tp(controller, TradeType.BUY, Decimal("100.05"))
-    assert controller.get_executor_config("buy_0", Decimal("100"), Decimal("1")) is None
+    assert controller.get_executor_config("buy_0", Decimal("100"), Decimal("1")) is not None
 
     controller.executors_info = []
     add_open_tp(controller, TradeType.BUY, Decimal("1000"))

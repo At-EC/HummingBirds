@@ -25,8 +25,14 @@ from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExe
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import (
     ActivateLossExitAction,
+    CancelTakeProfitAction,
     CreateExecutorAction,
     ExecutorAction,
+    FinalizeTinyMergeAction,
+    FinishTinyEntryAction,
+    MergeTinyPositionAction,
+    PrepareTinyMergeAction,
+    RestoreTinyExitAction,
     StopExecutorAction,
     StoreExecutorAction,
 )
@@ -395,7 +401,7 @@ class ExecutorOrchestrator:
                 ))
         return tuple(signature)
 
-    async def stop(self, max_executors_close_attempts: int = 3):
+    async def stop(self, max_executors_close_attempts: int = 3, skip_order_cancellation: bool = False):
         """
         Stop the orchestrator task and all active executors.
 
@@ -405,6 +411,16 @@ class ExecutorOrchestrator:
         is force-stopped synchronously, converting whatever it executed into a
         position hold so no exposure goes untracked.
         """
+        if skip_order_cancellation:
+            self._persist_recovery_snapshots()
+            for executors_list in self.active_executors.values():
+                for executor in executors_list:
+                    executor.stop()
+            self.store_all_positions()
+            self.store_all_executors()
+            self.active_executors.clear()
+            return
+
         for controller_id, executors_list in self.active_executors.items():
             for executor in executors_list:
                 if executor.is_closed or executor.status == RunnableStatus.SHUTTING_DOWN:
@@ -521,6 +537,7 @@ class ExecutorOrchestrator:
         """
         Execute the action and handle executors based on action type.
         """
+        self._persist_recovery_snapshots()
         controller_id = action.controller_id
         if controller_id is None:
             self.logger().error(f"Received action with controller_id=None: {action}. "
@@ -531,14 +548,115 @@ class ExecutorOrchestrator:
             self.positions_held[controller_id] = []
             self.cached_performance[controller_id] = PerformanceReport()
 
-        if isinstance(action, ActivateLossExitAction):
+        if isinstance(action, CancelTakeProfitAction):
+            self.cancel_take_profit_for_no_budget(action)
+        elif isinstance(action, ActivateLossExitAction):
             self.activate_loss_exit(action)
+        elif isinstance(action, FinishTinyEntryAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.finish_tiny_entry(action.cycle_id)
+        elif isinstance(action, PrepareTinyMergeAction):
+            executor = self._get_position_executor(action.controller_id, action.executor_id)
+            executor.prepare_tiny_merge(action.cycle_id, action.merge_id)
+        elif isinstance(action, MergeTinyPositionAction):
+            self.merge_tiny_position(action)
+        elif isinstance(action, FinalizeTinyMergeAction):
+            self.finalize_tiny_merge(action)
+        elif isinstance(action, RestoreTinyExitAction):
+            self.restore_tiny_exit(action)
         elif isinstance(action, CreateExecutorAction):
             self.create_executor(action)
         elif isinstance(action, StopExecutorAction):
             self.stop_executor(action)
         elif isinstance(action, StoreExecutorAction):
             self.store_executor(action)
+
+    def _get_position_executor(self, controller_id: str, executor_id: str) -> PositionExecutor:
+        executor = next(
+            (item for item in self.active_executors.get(controller_id, [])
+             if item.config.id == executor_id),
+            None,
+        )
+        if executor is None:
+            raise ValueError(f"PositionExecutor {executor_id} not found for controller {controller_id}.")
+        if not isinstance(executor, PositionExecutor):
+            raise ValueError(f"Executor {executor_id} is {type(executor).__name__}, not PositionExecutor.")
+        return executor
+
+    def merge_tiny_position(self, action: MergeTinyPositionAction):
+        target = self._get_position_executor(action.controller_id, action.executor_id)
+        source = self._get_position_executor(action.controller_id, action.source_executor_id)
+        tiny = source.config.tiny
+        if (target.config.tiny is not None or tiny is None
+                or tiny.cycle_id != action.cycle_id
+                or tiny.parent_l1_executor_id != target.config.id
+                or not source._tiny_merge_ready
+                or not source._tiny_merge_reconciled
+                or source._tiny_merge_finalized
+                or source._tiny_merge_id != action.merge_id
+                or action.remaining_amount != source._tiny_merge_remaining_amount
+                or action.cost_quote != source._tiny_merge_cost_basis):
+            reason = "source ready receipt or parent ownership validation failed"
+            target.reject_tiny_merge(action.merge_id, reason)
+            self.logger().error(
+                f"Tiny merge rejected: source {action.source_executor_id} has no exact ready receipt for "
+                f"cycle {action.cycle_id}, merge {action.merge_id}, and parent {target.config.id}."
+            )
+            return
+        applied = target.merge_tiny_position(
+            merge_id=action.merge_id,
+            cycle_id=action.cycle_id,
+            source_executor_id=action.source_executor_id,
+            remaining_amount=source._tiny_merge_remaining_amount,
+            cost_quote=source._tiny_merge_cost_basis,
+        )
+        if not applied:
+            target.reject_tiny_merge(action.merge_id, "parent executor rejected the merge")
+
+    def finalize_tiny_merge(self, action: FinalizeTinyMergeAction):
+        source = self._get_position_executor(action.controller_id, action.executor_id)
+        tiny = source.config.tiny
+        if (tiny is None or tiny.cycle_id != action.cycle_id
+                or source._tiny_merge_id != action.merge_id):
+            return
+        target = self._get_position_executor(action.controller_id, tiny.parent_l1_executor_id)
+        source.finalize_tiny_merge(action.cycle_id, action.merge_id, target)
+
+    def restore_tiny_exit(self, action: RestoreTinyExitAction):
+        source = self._get_position_executor(action.controller_id, action.executor_id)
+        tiny = source.config.tiny
+        if tiny is None or tiny.cycle_id != action.cycle_id or source._tiny_merge_finalized:
+            return
+        target = next(
+            (item for item in self.active_executors.get(action.controller_id, [])
+             if item.config.id == tiny.parent_l1_executor_id),
+            None,
+        )
+        if target is not None and source._tiny_merge_id in target._applied_tiny_merge_ids:
+            self.logger().error(
+                f"Tiny restore rejected: parent {target.config.id} already applied merge "
+                f"{source._tiny_merge_id}."
+            )
+            return
+        source.restore_tiny_exit(action.cycle_id)
+
+    def cancel_take_profit_for_no_budget(self, action: CancelTakeProfitAction):
+        executor = next(
+            (item for item in self.active_executors.get(action.controller_id, [])
+             if item.config.id == action.executor_id),
+            None,
+        )
+        if executor is None:
+            self.logger().error(
+                f"Cannot cancel TP for no budget: executor {action.executor_id} not found."
+            )
+            return
+        if not isinstance(executor, PositionExecutor):
+            self.logger().error(
+                f"Cannot cancel TP for no budget on {type(executor).__name__}."
+            )
+            return
+        executor.cancel_take_profit_for_no_budget()
 
     def activate_loss_exit(self, action: ActivateLossExitAction):
         controller_id = action.controller_id
@@ -569,8 +687,37 @@ class ExecutorOrchestrator:
         """
         Execute a list of actions.
         """
+        self._persist_recovery_snapshots()
         for action in actions:
             self.execute_action(action)
+
+    def _persist_recovery_snapshots(self):
+        for controller_id, executors in self.active_executors.items():
+            controller = self.strategy.controllers.get(controller_id)
+            persist = getattr(controller, "persist_recovery_snapshots", None)
+            if persist is None:
+                continue
+            snapshots = [
+                executor.snapshot_recovery_state()
+                for executor in executors
+                if hasattr(executor, "snapshot_recovery_state")
+            ]
+            persist(snapshots)
+
+    def _resume_recovered_merges(self, controller_id: str, controller) -> None:
+        if getattr(controller, "recovery_state", None) != "READY":
+            return
+        for executor in list(self.active_executors.get(controller_id, [])):
+            if not getattr(executor, "_recovery_resume_pending_l1_merge", False):
+                continue
+            try:
+                executor._resume_recovered_l1_merge()
+            except Exception as error:
+                controller.mark_recovery_blocked(str(error))
+                self.logger().error(
+                    f"Recovered merge resume blocked for {executor.config.id}: {error}"
+                )
+                return
 
     def create_executor(self, action: CreateExecutorAction):
         """
@@ -594,8 +741,23 @@ class ExecutorOrchestrator:
         else:
             raise ValueError("Unsupported executor config type")
 
+        controller = self.strategy.controllers.get(controller_id)
+        recovery_getter = getattr(controller, "get_recovery_restore_data", None)
+        recovery_data = recovery_getter(executor_config.id) if recovery_getter else None
+        if recovery_data is not None:
+            try:
+                executor.restore_recovery_state(
+                    recovery_data["record"], recovery_data["snapshots"]
+                )
+            except Exception as error:
+                controller.mark_recovery_blocked(str(error))
+                self.logger().error(f"Executor recovery blocked for {executor_config.id}: {error}")
+                return
         executor.start()
         self.active_executors[controller_id].append(executor)
+        if recovery_data is not None:
+            controller.complete_recovery_executor(executor_config.id)
+            self._resume_recovered_merges(controller_id, controller)
         # MarketsRecorder.get_instance().store_or_update_executor(executor)
         self.logger().debug(f"Created {type(executor).__name__} for controller {controller_id}")
 
