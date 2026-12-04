@@ -239,6 +239,11 @@ class ExecutorRuntimeRestorer:
         if (take_profit_order is not None and close_order is not None
                 and take_profit_order["client_order_id"] == close_order.order_id):
             close_order = None
+        duplicate_order_ids = {
+            take_profit_order["client_order_id"] if take_profit_order is not None else None,
+            close_order.order_id if close_order is not None else None,
+        }
+        duplicate_order_ids.discard(None)
         record = {
             "executor_id": config.id,
             "recovery_adopted": executor._recovery_adopted,
@@ -256,6 +261,7 @@ class ExecutorRuntimeRestorer:
             "loss_exit_orders": [
                 cls._snapshot_order(tracked, include_fills=include_fills)
                 for tracked in executor._loss_exit_orders.values()
+                if tracked.order_id not in duplicate_order_ids
             ],
             "terminal_order_ids": sorted(executor._loss_exit_terminal_order_ids),
             "loss_exit": {
