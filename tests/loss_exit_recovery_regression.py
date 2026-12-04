@@ -79,6 +79,28 @@ class LossExitRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(controller._loss_exit_recovery_required)
             self.assertTrue(old_path.exists())
 
+    async def test_terminal_active_order_is_reconciled_and_cleared(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = legacy_record()
+            legacy["active_order_id"] = "filled-exit-order"
+            executor = completed_executor_record()
+            executor["loss_exit"]["state"] = "ELIGIBLE"
+            controller, old_path = await self.prepare_controller(
+                directory, legacy, [executor]
+            )
+            adapter = MagicMock()
+            adapter.fetch_order_snapshot = AsyncMock(
+                return_value=SimpleNamespace(status="FILLED")
+            )
+            controller._recovery_coordinator.adapter_factory = MagicMock(return_value=adapter)
+
+            await controller._prepare_recovery_actions()
+
+            self.assertFalse(controller._loss_exit_recovery_required)
+            self.assertFalse(old_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
