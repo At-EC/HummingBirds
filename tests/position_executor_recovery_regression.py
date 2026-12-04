@@ -190,8 +190,18 @@ class PositionExecutorRecoveryTests(unittest.TestCase):
         record = executor.snapshot_recovery_state()
         self.assertEqual(record["open_order"]["client_order_id"], "open-1")
         self.assertEqual(record["take_profit_order"]["client_order_id"], "tp-1")
-        self.assertEqual(record["loss_exit_orders"][0]["client_order_id"], "tp-1")
+        self.assertEqual(record["loss_exit_orders"], [])
         self.assertTrue(record["loss_exit"]["lock_held"])
+
+        from hummingbot.strategy_v2.controllers.executor_recovery import validate_recovery_payload
+        validate_recovery_payload({
+            "schema_version": 1,
+            "controller_id": "bot-a",
+            "connector_name": "binance_paper_trade",
+            "trading_pair": "ETH-USDT",
+            "updated_at": 100.0,
+            "executors": [record],
+        })
 
 
 if __name__ == "__main__":

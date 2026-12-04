@@ -450,3 +450,13 @@
 - 验证：老 SELL 854.58×0.059 和 855.24×0.060 均在 12:20:19 UTC FILLED；实际 myTrades 价格分别为 854.58 和 855.24，证明按原限价成交而非撤单改市价。12:28:58 新 SELL 851.30×0.119 创建成功。快照时价格 850.49、可用 ZEC 0.019918，开放订单 26 BUY、62 SELL。
 - 提交与部署：仅更新项目记忆，无部署或重启。
 - 遗留问题：当前可用 ZEC 很低，其他新 TP 仍可能因余额不足失败；不能仅凭创建日志认定新 TP 已成交。
+
+
+## 2026-12-04：修复 loss exit 重复快照导致停止新挂单
+
+- 用户目标：检查 Bot 没有新 BUY/SELL 并修复。
+- 实际改动：只读定位后扩展 `ExecutorRuntimeRestorer.snapshot()` 去重：TP/close 别名之外，loss_exit_orders 也不再重复序列化同一客户端订单 ID。主分支合并保留 Tiny 的 include_fills 和其他恢复元数据。
+- 新发现：15:30:11 UTC 一笔 BUY 平仓完成后，`take_profit_order` 与 `loss_exit_orders` 同时包含同一订单，保存快照触发 `duplicate order id` 并使 Controller BLOCKED。磁盘保留最后有效快照，因此无需清空恢复数据。
+- 验证：真实场景测试要求 loss_exit_orders 中不再保留重复别名且通过 `validate_recovery_payload`，在旧代码失败后转为通过。hotfix 全文件 123 项通过，实际 `c00f90d` 镜像再次 123 项通过；主分支 `8e58afd` 异步全文件 408 项通过。
+- 提交与部署：hotfix `c00f90d`，实盘镜像 `v2.17.0-no-budget-direction-c00f90d`。02:16 UTC 保留订单重建，接管引导补登记 14 笔；44 笔基线全部保留，缺失 0、新增 0。当前恢复 BLOCK=0，02:16:34 已重新创建多笔 BUY 和 SELL。备份位于 `/root/condor-backups/loss-exit-snapshot-dedup/20261204T021547Z/`。
+- 遗留问题：继续观察后续平仓完成后的快照和订单恢复，不能将新订单创建视为已成交。
