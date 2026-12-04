@@ -18,7 +18,7 @@
 
 - SSH 主机：`root@103.193.150.25`；使用本地既有密钥和 `known_hosts`，秘密不进入仓库。
 - Bot 容器：`bot_20261126161333-20261126-161343`
-- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-c00f90d`（2026-12-04 02:16 UTC 起；增加 loss exit 恢复快照去重，不包含 Tiny）。
+- 运行镜像：`hummingbot/pmm-mister-loss-exit:v2.17.0-no-budget-direction-35d5e81`（2026-12-04 04:26 UTC 起；增加退出记录交易所终态清理，不包含 Tiny）。
 - Controller：`pmm_mister_loss_exit`
 - Controller 配置 ID：`pmm_mister_loss_exit_sample`
 - Connector / 交易对：Binance 现货，`ZEC-USDT`
@@ -36,6 +36,7 @@
 - 2026-12-01 12:20 UTC 买单只读检查：Bot running、恢复 BLOCK=0、Binance 实际 23 BUY OPEN、60 SELL OPEN、1 SELL 部分成交；可用 USDT 7142，价格约 851.80。最高 BUY 836.73 为 sell_0 的 TP，不是入场单；最近新 BUY 为 11:35 UTC。L1 预期 TP 856.72 与已有 SELL 858.86 相距 0.2498%，小于 0.3% 容差，确认被过滤；L2 不被该距离过滤，其他实时档位原因未单独确认，不猜测。
 - 2026-12-01 12:30 UTC 卖单检查：两笔老 SELL 854.58×0.059、855.24×0.060 在 12:20:19 已 FILLED，说明撤销过程中已按原限价成交，不是撤单转市价。no-budget 并未完全停止新 TP：12:28:58 仍创建 SELL 851.30×0.119。快照时可用 ZEC 仅 0.019918，其他 SELL/TP 仍有 -2010 失败；开放订单为 26 BUY、62 SELL。
 - 2026-12-04 02:16 UTC 修复 loss exit 重复快照后恢复挂单：TP/close/loss_exit_orders 不再重复序列化同一订单。44 笔基线全部保留，当前恢复 BLOCK=0，02:16:34 已重新创建多笔 BUY/SELL；hotfix 123 项、主分支 408 项测试通过。
+- 2026-12-04 04:26 UTC 增加退出记录交易所终态核对：已 FILLED 的 active_order_id 不再永久阻塞，UNKNOWN 或仍有开放退出/锁/对账要求继续保护。目标旧记录已清除，当前 BLOCK=0、unfinished 警告=0，新 BUY/SELL 已恢复；hotfix 124 项、主分支 409 项测试通过。
 
 ## 2026-11-28 恢复与 Condor 状态修复
 
