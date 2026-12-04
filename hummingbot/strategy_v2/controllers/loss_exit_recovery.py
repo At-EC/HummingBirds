@@ -27,8 +27,9 @@ class LossExitRecoveryStore:
         temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         temporary.replace(self.path)
 
-    def unfinished_records(self, executor_records: list[dict]) -> list[dict]:
+    def unfinished_records(self, executor_records: list[dict], terminal_order_ids=None) -> list[dict]:
         """Remove only legacy records proven terminal by the main recovery snapshot."""
+        terminal_order_ids = set(terminal_order_ids or [])
         executors_by_id = {
             executor.get("executor_id"): executor for executor in executor_records
         }
@@ -54,11 +55,19 @@ class LossExitRecoveryStore:
                 order is not None and order.get("status") in active_statuses
                 for order in exit_orders
             )
+            active_order_id = record.get("active_order_id")
+            terminal_active_order = active_order_id in terminal_order_ids
+            state_resolved = (
+                loss_exit.get("state") in {"COMPLETED", "TERMINATED"}
+                or (terminal_active_order and loss_exit.get("state") in {
+                    "WATCHING", "ACTIVATION_WAIT", "ELIGIBLE",
+                })
+            )
             resolved = (
                 executor is not None
-                and record.get("active_order_id") is None
+                and (active_order_id is None or terminal_active_order)
                 and not record.get("reconciliation_required", False)
-                and loss_exit.get("state") in {"COMPLETED", "TERMINATED"}
+                and state_resolved
                 and not loss_exit.get("lock_held", False)
                 and not loss_exit.get("reconciliation_required", False)
                 and not has_open_exit

@@ -460,3 +460,13 @@
 - 验证：真实场景测试要求 loss_exit_orders 中不再保留重复别名且通过 `validate_recovery_payload`，在旧代码失败后转为通过。hotfix 全文件 123 项通过，实际 `c00f90d` 镜像再次 123 项通过；主分支 `8e58afd` 异步全文件 408 项通过。
 - 提交与部署：hotfix `c00f90d`，实盘镜像 `v2.17.0-no-budget-direction-c00f90d`。02:16 UTC 保留订单重建，接管引导补登记 14 笔；44 笔基线全部保留，缺失 0、新增 0。当前恢复 BLOCK=0，02:16:34 已重新创建多笔 BUY 和 SELL。备份位于 `/root/condor-backups/loss-exit-snapshot-dedup/20261204T021547Z/`。
 - 遗留问题：继续观察后续平仓完成后的快照和订单恢复，不能将新订单创建视为已成交。
+
+
+## 2026-12-04：按交易所终态清理已完成 loss exit 记录
+
+- 用户目标：首次去重修复后仍没有新买卖单，继续定位并修复。
+- 实际改动：恢复时读取 loss exit 记录中的 active_order_id，并逐笔直查交易所；只有 FILLED/CANCELED/FAILED 才进入终态集合。本地 Executor 无开放退出单、无锁且无需对账时，允许清理已完成或已回到 WATCHING/ACTIVATION_WAIT/ELIGIBLE 的记录。UNKNOWN、开放退出、锁和对账要求继续保留阻塞。主分支合并保留 Tiny 恢复调用。
+- 新发现：35d5e81 前的 `unfinished_records()` 只看本地快照且要求 active_order_id=None。当前记录指向的 BUY 退出单 `x-MG43PCSNBZCUT661bc6f36857509ca` 实际已 FILLED，但 Executor 最后快照为 ELIGIBLE，导致每次启动持续报告 Unfinished loss exit record 并过滤新挂单。交易所现有 44 笔订单只是旧单残留。
+- 验证：新增 active_order_id=FILLED、Executor=ELIGIBLE 的恢复测试在旧代码失败后转为通过。hotfix 全文件 124 项通过，实际 `35d5e81` 镜像再次 124 项通过；主分支 `35f52e3` 异步全文件 409 项通过。
+- 提交与部署：hotfix `35d5e81`，实盘镜像 `v2.17.0-no-budget-direction-35d5e81`。04:26 UTC 保留订单重建，接管引导 adopted=0；目标旧记录已删除，当前恢复 BLOCK=0、unfinished 警告=0，04:26:54–55 重新创建多笔 BUY 和 SELL。对照时 44 笔基线中 42 笔仍在，2 笔 BUY 均 CANCELED 且零成交，另有 18 笔新增，总计 60 笔。备份位于 `/root/condor-backups/loss-exit-terminal-fix/20261204T042600Z/`。
+- 遗留问题：继续观察新订单后续成交、快照保存和下一次恢复；不能把新创建订单称为成交。

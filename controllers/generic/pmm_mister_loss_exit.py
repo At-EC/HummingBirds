@@ -1102,10 +1102,37 @@ class PMMisterLossExit(_pmm_mister.PMMister):
         if not self._recovery_pending and self.recovery_state == "RESTORING":
             self.recovery_state = "READY"
 
-    def _refresh_loss_exit_recovery_requirement(self, payload) -> None:
+    def _refresh_loss_exit_recovery_requirement(self, payload, terminal_order_ids=None) -> None:
         executor_records = payload.get("executors", []) if payload else []
-        unresolved = self._loss_exit_recovery_store.unfinished_records(executor_records)
+        unresolved = self._loss_exit_recovery_store.unfinished_records(
+            executor_records, terminal_order_ids=terminal_order_ids
+        )
         self._loss_exit_recovery_required = bool(unresolved)
+
+    async def _terminal_loss_exit_order_ids(self) -> set[str]:
+        import json
+
+        root = self._loss_exit_recovery_store.path.parent
+        if not root.exists():
+            return set()
+        active_order_ids = set()
+        for path in root.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            order_id = record.get("active_order_id")
+            if order_id:
+                active_order_ids.add(order_id)
+        if not active_order_ids:
+            return set()
+        adapter = self._recovery_coordinator.adapter_factory()
+        terminal = set()
+        for order_id in sorted(active_order_ids):
+            snapshot = await adapter.fetch_order_snapshot(order_id)
+            if snapshot.status in {"FILLED", "CANCELED", "FAILED"}:
+                terminal.add(order_id)
+        return terminal
 
     async def _prepare_recovery_actions(self) -> None:
         try:
@@ -1114,7 +1141,10 @@ class PMMisterLossExit(_pmm_mister.PMMister):
                 self._refresh_loss_exit_recovery_requirement(None)
                 self.recovery_state = "READY"
                 return
-            self._refresh_loss_exit_recovery_requirement(recovered["payload"])
+            terminal_order_ids = await self._terminal_loss_exit_order_ids()
+            self._refresh_loss_exit_recovery_requirement(
+                recovered["payload"], terminal_order_ids=terminal_order_ids
+            )
             self.restore_tiny_state(
                 recovered["payload"].get("tiny_state"), recovered["payload"]["executors"]
             )
